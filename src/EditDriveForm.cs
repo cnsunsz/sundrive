@@ -11,26 +11,55 @@ namespace SunDrive;
 
 /// <summary>Add / edit one storage. iOS-style grouped cards; fields shown
 /// depend on the storage type. For R2/S3 the bucket field is an editable
-/// dropdown that auto-loads the account's bucket list via `rclone lsd`.</summary>
+/// dropdown that auto-loads the account's bucket list via `rclone lsd`.
+///
+/// Layout is fully explicit (absolute bounds computed in LayoutContent,
+/// scaled by DeviceDpi). No AutoSize/Flow/Table containers: v0.2.0 used
+/// AutoSize cards around a percent-column TableLayoutPanel whose rows were
+/// all Dock=Fill, so the preferred width computed to ~0 and the cards
+/// collapsed into narrow strips on real machines.</summary>
 public sealed class EditDriveForm : Form
 {
     private readonly DriveConfig _drive;
+    private readonly HashSet<string> _usedLetters;
+    private readonly string _originalLetter;
     private readonly Dictionary<string, Control> _fields = new();
-    private readonly Dictionary<string, Panel> _rows = new();
-    private readonly Dictionary<string, (TableLayoutPanel Table, int Index)> _rowPos = new();
-    private readonly ComboBox _typeBox = new() { DropDownStyle = ComboBoxStyle.DropDownList };
-    private readonly ComboBox _letterBox = new() { DropDownStyle = ComboBoxStyle.DropDownList };
-    private readonly ComboBox _bucketBox = new() { DropDownStyle = ComboBoxStyle.DropDown };
-    private readonly PillButton _loadBucketsBtn = new() { Text = "加载桶列表", Width = 138, Height = 36 };
+    private readonly Dictionary<string, Row> _rows = new();
+    private readonly List<Section> _sections = new();
+    private readonly ComboBox _typeBox = new() { DropDownStyle = ComboBoxStyle.DropDownList, IntegralHeight = false };
+    private readonly ComboBox _letterBox = new() { DropDownStyle = ComboBoxStyle.DropDownList, IntegralHeight = false };
+    private readonly ComboBox _bucketBox = new() { DropDownStyle = ComboBoxStyle.DropDown, IntegralHeight = false };
+    private readonly PillButton _loadBucketsBtn = new() { Text = "加载桶列表" };
     private readonly Label _bucketStatus = new()
     {
         Font = Theme.Caption, ForeColor = Theme.TextSecondary, AutoSize = false,
-        Height = 20, Visible = false,
+        BackColor = Theme.Card, Visible = false,
+        TextAlign = ContentAlignment.MiddleLeft,
     };
     private readonly Timer _debounce = new() { Interval = 800 };
     private string _lastAutoSignature = "";
     private bool _loadingBuckets;
-    private Panel _bucketRow;
+    private bool _layingOut;
+
+    private Panel _header, _scroll, _content, _buttons;
+    private PillButton _okBtn, _cancelBtn;
+
+    private sealed class Row
+    {
+        public string Key;
+        public Panel Panel;
+        public Label Label;
+        public Control Control;      // main input (null for bucket row)
+        public bool IsBucket;
+        public bool Visible = true;
+    }
+
+    private sealed class Section
+    {
+        public SectionLabel Label;
+        public CardPanel Card;
+        public List<Row> Rows = new();
+    }
 
     private static readonly (string Key, string Label, bool Secret, StorageType[] Types)[] FieldDefs =
     {
@@ -47,64 +76,61 @@ public sealed class EditDriveForm : Form
         ("KeyFile", "私钥路径（可空）", false, new[] { StorageType.Sftp }),
     };
 
+    /// <summary>Design-unit -> device pixels at the current DPI.</summary>
+    private int U(double v) => (int)Math.Round(v * DeviceDpi / 96.0);
+
     public EditDriveForm(DriveConfig drive, IEnumerable<string> usedLetters)
     {
         _drive = drive;
+        _usedLetters = new HashSet<string>(usedLetters, StringComparer.OrdinalIgnoreCase);
+        _originalLetter = drive.DriveLetter;
         Text = string.IsNullOrWhiteSpace(drive.Name) ? "添加存储" : "编辑存储";
-        Width = 640;
-        Height = 780;
-        MinimumSize = new Size(560, 560);
+        ClientSize = new Size(660, 800);
+        MinimumSize = new Size(600, 600);
         StartPosition = FormStartPosition.CenterParent;
         MinimizeBox = false;
         MaximizeBox = false;
         Theme.ApplyForm(this);
         Icon = Theme.LoadAppIcon();
 
-        var header = new Panel { Dock = DockStyle.Top, Height = 74, BackColor = Theme.Background };
-        header.Controls.Add(new Label
+        // ---- header ----
+        _header = new Panel { Dock = DockStyle.Top, Height = 72, BackColor = Theme.Background };
+        _header.Controls.Add(new Label
         {
             Text = Text, Font = Theme.Font(22f, FontStyle.Bold), ForeColor = Theme.TextPrimary,
-            AutoSize = true, Location = new Point(22, 16),
+            AutoSize = true, Location = new Point(20, 14),
         });
 
-        var scroll = new Panel { Dock = DockStyle.Fill, AutoScroll = true, BackColor = Theme.Background };
-        var flow = new FlowLayoutPanel
-        {
-            Dock = DockStyle.Top, FlowDirection = FlowDirection.TopDown, WrapContents = false,
-            AutoSize = true, BackColor = Theme.Background, Padding = new Padding(20, 0, 20, 16),
-        };
-        scroll.Controls.Add(flow);
-        scroll.Resize += (_, _) =>
-        {
-            flow.Width = scroll.ClientSize.Width;
-            foreach (Control c in flow.Controls) c.Width = Math.Max(420, scroll.ClientSize.Width - 40);
-        };
+        // ---- scrollable content (explicit layout, see LayoutContent) ----
+        _scroll = new Panel { Dock = DockStyle.Fill, AutoScroll = true, BackColor = Theme.Background };
+        _content = new Panel { Location = new Point(0, 0), BackColor = Theme.Background };
+        _scroll.Controls.Add(_content);
+        _scroll.Resize += (_, _) => LayoutContent();
 
         // ---- basic group ----
-        var basic = MakeCard(flow, "基本信息");
-        AddRow(basic, "名称", TextBoxFor("Name", drive.Name));
+        var basic = MakeSection("基本信息");
+        AddRow(basic, null, "名称", TextBoxFor("Name", drive.Name));
         foreach (var t in Enum.GetValues<StorageType>()) _typeBox.Items.Add(StorageTypeNames.Display(t));
         _typeBox.SelectedIndex = (int)drive.Type;
         Theme.StyleComboBox(_typeBox);
         _typeBox.SelectedIndexChanged += (_, _) => { UpdateFieldVisibility(); ScheduleBucketLoad(); };
         _fields["Type"] = _typeBox;
-        AddRow(basic, "类型", _typeBox);
+        AddRow(basic, null, "类型", _typeBox);
 
-        var used = new HashSet<string>(usedLetters, StringComparer.OrdinalIgnoreCase);
         for (char c = 'C'; c <= 'Z'; c++)
         {
             var letter = c.ToString();
             bool occupied = Directory.Exists(letter + ":\\") && letter != drive.DriveLetter;
-            bool takenByOther = used.Contains(letter) && letter != drive.DriveLetter;
+            bool takenByOther = _usedLetters.Contains(letter) && letter != drive.DriveLetter;
             _letterBox.Items.Add(occupied || takenByOther ? letter + "（已占用）" : letter);
             if (letter == drive.DriveLetter) _letterBox.SelectedIndex = _letterBox.Items.Count - 1;
         }
         if (_letterBox.SelectedIndex < 0) _letterBox.SelectedIndex = 0;
         Theme.StyleComboBox(_letterBox);
-        AddRow(basic, "盘符", _letterBox);
+        AddRow(basic, null, "盘符", _letterBox);
 
         // ---- connection group ----
-        var conn = MakeCard(flow, "连接信息");
+        var conn = MakeSection("连接信息");
         foreach (var (key, label, secret, _) in FieldDefs)
         {
             var value = key == "Port"
@@ -114,127 +140,185 @@ public sealed class EditDriveForm : Form
             if (secret) tb.UseSystemPasswordChar = true;
             if (key is "AccountId" or "Endpoint" or "AccessKey" or "SecretKey")
                 tb.TextChangedInner += (_, _) => ScheduleBucketLoad();
-            AddRow(conn, label, tb, key);
+            AddRow(conn, key, label, tb);
         }
-        _bucketRow = BuildBucketRow(conn, drive.Bucket);
+        AddBucketRow(conn, drive.Bucket);
 
         // ---- options group ----
-        var options = MakeCard(flow, "选项");
-        AddRow(options, "远程子目录（可空）", TextBoxFor("RemotePath", drive.RemotePath));
-        AddRow(options, "本地缓存上限", TextBoxFor("CacheMaxSize", drive.CacheMaxSize));
-        var autoMount = new IosToggle { Text = "开机自动挂载", Checked = drive.AutoMount, Width = 300 };
-        var readOnly = new IosToggle { Text = "只读挂载（默认可读写）", Checked = drive.ReadOnly, Width = 340 };
+        var options = MakeSection("选项");
+        AddRow(options, null, "远程子目录（可空）", TextBoxFor("RemotePath", drive.RemotePath));
+        AddRow(options, null, "本地缓存上限", TextBoxFor("CacheMaxSize", drive.CacheMaxSize));
+        var autoMount = new IosToggle { Text = "开机自动挂载", Checked = drive.AutoMount };
+        var readOnly = new IosToggle { Text = "只读挂载（默认可读写）", Checked = drive.ReadOnly };
         _fields["AutoMount"] = autoMount;
         _fields["ReadOnly"] = readOnly;
-        AddRow(options, "", autoMount);
-        AddRow(options, "", readOnly);
+        AddRow(options, null, "", autoMount);
+        AddRow(options, null, "", readOnly);
 
         // ---- buttons ----
-        var ok = new PillButton { Text = "保存", Width = 130, Primary = true };
-        var cancel = new PillButton { Text = "取消", Width = 110, DialogResult = DialogResult.Cancel };
-        ok.Click += (_, _) => { if (Apply()) { DialogResult = DialogResult.OK; Close(); } };
-        var buttons = new FlowLayoutPanel
-        {
-            Dock = DockStyle.Bottom, FlowDirection = FlowDirection.RightToLeft,
-            Padding = new Padding(20, 10, 20, 16), Height = 72, BackColor = Theme.Background,
-        };
-        cancel.Margin = new Padding(12, 0, 0, 0);
-        buttons.Controls.Add(cancel);
-        buttons.Controls.Add(ok);
-        AcceptButton = ok;
-        CancelButton = cancel;
+        _okBtn = new PillButton { Text = "保存", Primary = true };
+        _cancelBtn = new PillButton { Text = "取消", DialogResult = DialogResult.Cancel };
+        _okBtn.Click += (_, _) => { if (Apply()) { DialogResult = DialogResult.OK; Close(); } };
+        _buttons = new Panel { Dock = DockStyle.Bottom, Height = 74, BackColor = Theme.Background };
+        _buttons.Controls.Add(_okBtn);
+        _buttons.Controls.Add(_cancelBtn);
+        _buttons.Resize += (_, _) => LayoutButtons();
+        AcceptButton = _okBtn;
+        CancelButton = _cancelBtn;
 
-        Controls.Add(scroll);
-        Controls.Add(buttons);
-        Controls.Add(header);
+        Controls.Add(_scroll);
+        Controls.Add(_buttons);
+        Controls.Add(_header);
 
         _debounce.Tick += async (_, _) => { _debounce.Stop(); await LoadBucketsAsync(manual: false); };
         _loadBucketsBtn.Click += async (_, _) => await LoadBucketsAsync(manual: true);
         FormClosed += (_, _) => _debounce.Dispose();
+        Shown += (_, _) => { LayoutButtons(); LayoutContent(); };
 
         UpdateFieldVisibility();
         // Existing drive with credentials: auto-load once on open.
         ScheduleBucketLoad();
     }
 
-    // ---------- layout helpers ----------
-    private CardPanel MakeCard(FlowLayoutPanel flow, string title)
+    // ---------- construction helpers ----------
+    private Section MakeSection(string title)
     {
-        var label = new SectionLabel(title);
-        flow.Controls.Add(label);
-        var card = new CardPanel
+        var section = new Section
         {
-            AutoSize = true, AutoSizeMode = AutoSizeMode.GrowAndShrink,
-            Padding = new Padding(16, 8, 16, 8), Margin = new Padding(0, 0, 0, 8),
+            Label = new SectionLabel(title) { AutoSize = false, Margin = new Padding(0) },
+            Card = new CardPanel { Padding = new Padding(0) },
         };
-        var table = new TableLayoutPanel
-        {
-            Dock = DockStyle.Top, ColumnCount = 1, AutoSize = true,
-            AutoSizeMode = AutoSizeMode.GrowAndShrink, BackColor = Theme.Card,
-        };
-        table.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
-        card.Controls.Add(table);
-        card.Tag = table;
-        flow.Controls.Add(card);
-        return card;
+        _content.Controls.Add(section.Label);
+        _content.Controls.Add(section.Card);
+        _sections.Add(section);
+        return section;
     }
 
-    private Panel AddRow(CardPanel card, string label, Control control, string key = null)
+    private void AddRow(Section section, string key, string label, Control control)
     {
-        var table = (TableLayoutPanel)card.Tag;
-        var row = new Panel { Height = 48, Dock = DockStyle.Fill, BackColor = Theme.Card };
+        var row = new Row { Key = key, Control = control, Panel = new Panel { BackColor = Theme.Card } };
         if (!string.IsNullOrEmpty(label))
         {
-            row.Controls.Add(new Label
+            row.Label = new Label
             {
                 Text = label, Font = Theme.Body, ForeColor = Theme.TextPrimary,
-                AutoSize = false, Width = 168, Dock = DockStyle.Left,
+                AutoSize = false, BackColor = Theme.Card,
                 TextAlign = ContentAlignment.MiddleLeft,
-            });
+            };
+            row.Panel.Controls.Add(row.Label);
         }
-        control.Dock = DockStyle.Fill;
-        if (control is RoundedTextBox or ComboBox)
-            control.Margin = new Padding(0, 6, 0, 6);
-        var holder = new Panel { Dock = DockStyle.Fill, BackColor = Theme.Card, Padding = new Padding(0, 6, 0, 6) };
-        holder.Controls.Add(control);
-        row.Controls.Add(holder);
-        int r = table.RowCount++;
-        table.RowStyles.Add(new RowStyle(SizeType.Absolute, 48));
-        table.Controls.Add(row, 0, r);
-        if (key != null) { _rows[key] = row; _rowPos[key] = (table, r); }
-        return row;
+        row.Panel.Controls.Add(control);
+        section.Card.Controls.Add(row.Panel);
+        section.Rows.Add(row);
+        if (key != null) _rows[key] = row;
     }
 
-    private RoundedTextBox TextBoxFor(string key, string value)
-    {
-        var tb = new RoundedTextBox { Text = value };
-        _fields[key] = tb;
-        return tb;
-    }
-
-    private Panel BuildBucketRow(CardPanel card, string bucket)
+    private void AddBucketRow(Section section, string bucket)
     {
         Theme.StyleComboBox(_bucketBox);
         _bucketBox.Text = bucket ?? "";
         _fields["Bucket"] = _bucketBox;
+        var row = new Row { Key = "Bucket", IsBucket = true, Panel = new Panel { BackColor = Theme.Card } };
+        row.Label = new Label
+        {
+            Text = "桶名", Font = Theme.Body, ForeColor = Theme.TextPrimary,
+            AutoSize = false, BackColor = Theme.Card,
+            TextAlign = ContentAlignment.MiddleLeft,
+        };
+        row.Panel.Controls.Add(row.Label);
+        row.Panel.Controls.Add(_bucketBox);
+        row.Panel.Controls.Add(_loadBucketsBtn);
+        row.Panel.Controls.Add(_bucketStatus);
+        section.Card.Controls.Add(row.Panel);
+        section.Rows.Add(row);
+        _rows["Bucket"] = row;
+    }
 
-        var inner = new Panel { Dock = DockStyle.Fill, BackColor = Theme.Card };
-        _loadBucketsBtn.Dock = DockStyle.Right;
-        var comboHolder = new Panel { Dock = DockStyle.Fill, BackColor = Theme.Card, Padding = new Padding(0, 0, 10, 0) };
-        _bucketBox.Dock = DockStyle.Fill;
-        comboHolder.Controls.Add(_bucketBox);
-        inner.Controls.Add(comboHolder);
-        inner.Controls.Add(_loadBucketsBtn);
+    private RoundedTextBox TextBoxFor(string key, string value)
+    {
+        var tb = new RoundedTextBox { Text = value, BackColor = Theme.Card };
+        _fields[key] = tb;
+        return tb;
+    }
 
-        var wrap = new Panel { Dock = DockStyle.Fill, BackColor = Theme.Card };
-        _bucketStatus.Dock = DockStyle.Bottom;
-        inner.Dock = DockStyle.Top;
-        inner.Height = 36;
-        wrap.Controls.Add(_bucketStatus);
-        wrap.Controls.Add(inner);
+    // ---------- explicit layout ----------
+    private void LayoutButtons()
+    {
+        if (_buttons == null || _buttons.ClientSize.Width == 0) return;
+        int h = U(42), y = Math.Max(0, (_buttons.ClientSize.Height - h) / 2);
+        int cancelW = U(112), okW = U(132), right = _buttons.ClientSize.Width - U(20);
+        _cancelBtn.SetBounds(right - cancelW, y, cancelW, h);
+        _okBtn.SetBounds(right - cancelW - U(12) - okW, y, okW, h);
+    }
 
-        var row = AddRow(card, "桶名", wrap, "Bucket");
-        return row;
+    private void LayoutContent()
+    {
+        if (_layingOut || _scroll == null || _sections.Count == 0) return;
+        if (_scroll.ClientSize.Width == 0 || _scroll.ClientSize.Height == 0) return;
+        _layingOut = true;
+        try
+        {
+            _header.Height = U(72);
+            _buttons.Height = U(74);
+
+            int available = _scroll.ClientSize.Width - SystemInformation.VerticalScrollBarWidth;
+            int contentW = Math.Max(available, U(560));
+            int margin = U(20);
+            int cardW = contentW - margin * 2;
+            int labelW = U(152);
+            int rowH = U(56);
+            int inputH = U(40);
+
+            int y = U(2);
+            bool first = true;
+            foreach (var section in _sections)
+            {
+                y += first ? U(4) : U(18);
+                first = false;
+                section.Label.SetBounds(margin + U(4), y, cardW - U(8), U(26));
+                y += U(26) + U(8);
+
+                int cardY = y;
+                int rowY = U(8);
+                foreach (var row in section.Rows)
+                {
+                    row.Panel.Visible = row.Visible;
+                    if (!row.Visible) continue;
+                    int h = row.IsBucket && _bucketStatus.Visible ? U(86) : rowH;
+                    int rowW = cardW - U(32);
+                    row.Panel.SetBounds(U(16), rowY, rowW, h);
+                    int ctrlX = labelW + U(8);
+                    int ctrlW = Math.Max(U(120), rowW - ctrlX);
+                    row.Label?.SetBounds(0, 0, labelW, rowH);
+                    if (row.IsBucket)
+                    {
+                        int btnW = U(142);
+                        _bucketBox.SetBounds(ctrlX, U(8), Math.Max(U(100), ctrlW - btnW - U(10)), inputH);
+                        _bucketBox.DropDownHeight = U(240);
+                        _loadBucketsBtn.SetBounds(ctrlX + ctrlW - btnW, U(8), btnW, inputH);
+                        _bucketStatus.SetBounds(ctrlX, U(54), ctrlW, U(24));
+                    }
+                    else if (row.Control is IosToggle)
+                    {
+                        int th = U(36);
+                        row.Control.SetBounds(ctrlX, (rowH - th) / 2, Math.Min(U(400), ctrlW), th);
+                    }
+                    else
+                    {
+                        row.Control.SetBounds(ctrlX, (rowH - inputH) / 2, ctrlW, inputH);
+                        if (row.Control is ComboBox combo) combo.DropDownHeight = U(240);
+                    }
+                    rowY += h;
+                }
+                int cardH = rowY + U(8);
+                section.Card.SetBounds(margin, cardY, cardW, cardH);
+                y = cardY + cardH;
+            }
+            int contentH = y + U(20);
+            _content.SetBounds(0, 0, contentW, contentH);
+            _scroll.AutoScrollMinSize = new Size(contentW, contentH);
+        }
+        finally { _layingOut = false; }
     }
 
     private void SetBucketStatus(string text, bool isError)
@@ -242,26 +326,17 @@ public sealed class EditDriveForm : Form
         _bucketStatus.Text = text ?? "";
         _bucketStatus.ForeColor = isError ? Theme.Red : Theme.TextSecondary;
         _bucketStatus.Visible = !string.IsNullOrEmpty(text);
-        if (_rowPos.TryGetValue("Bucket", out var pos))
-            pos.Table.RowStyles[pos.Index].Height = _bucketStatus.Visible ? 72 : 48;
-        PerformLayout();
+        LayoutContent();
     }
 
     private void UpdateFieldVisibility()
     {
         var type = (StorageType)_typeBox.SelectedIndex;
         foreach (var (key, _, _, types) in FieldDefs)
-            SetRowVisible(key, types.Contains(type));
-        SetRowVisible("Bucket", StorageTypeNames.IsObjectStorage(type));
-    }
-
-    private void SetRowVisible(string key, bool visible)
-    {
-        if (!_rows.TryGetValue(key, out var row)) return;
-        row.Visible = visible;
-        if (_rowPos.TryGetValue(key, out var pos))
-            pos.Table.RowStyles[pos.Index].Height =
-                visible ? (key == "Bucket" && _bucketStatus.Visible ? 72 : 48) : 0;
+            if (_rows.TryGetValue(key, out var row)) row.Visible = types.Contains(type);
+        if (_rows.TryGetValue("Bucket", out var bucketRow))
+            bucketRow.Visible = StorageTypeNames.IsObjectStorage(type);
+        LayoutContent();
     }
 
     private string TextOf(string key) => _fields.TryGetValue(key, out var c) ? (c.Text ?? "").Trim() : "";
@@ -441,9 +516,16 @@ public sealed class EditDriveForm : Form
     // ---------- apply ----------
     private bool Apply()
     {
+        var letter = _letterBox.SelectedItem?.ToString() ?? "";
+        if (letter.Contains("已占用"))
+        {
+            MessageBox.Show(this, $"盘符 {letter[..1]}: 已被占用，请换一个盘符。",
+                "请检查填写内容", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+            return false;
+        }
         _drive.Name = TextOf("Name");
         _drive.Type = (StorageType)_typeBox.SelectedIndex;
-        _drive.DriveLetter = _letterBox.SelectedItem.ToString()[..1];
+        _drive.DriveLetter = letter[..1];
         _drive.AccountId = TextOf("AccountId");
         _drive.Endpoint = TextOf("Endpoint");
         _drive.Region = TextOf("Region");
@@ -462,6 +544,9 @@ public sealed class EditDriveForm : Form
         _drive.ReadOnly = (_fields["ReadOnly"] as IosToggle).Checked;
 
         var errors = _drive.Validate().ToList();
+        if (_usedLetters.Contains(_drive.DriveLetter) &&
+            !string.Equals(_drive.DriveLetter, _originalLetter, StringComparison.OrdinalIgnoreCase))
+            errors.Add($"盘符 {_drive.DriveLetter}: 已被其他存储使用");
         if (errors.Count > 0)
         {
             MessageBox.Show(this, string.Join("\n", errors), "请检查填写内容",
