@@ -291,6 +291,15 @@ public static class SelfTest
         Check("per-drive cache dir overrides global cache dir",
             Core.ResolveCacheDir(perDrive, customCfg, @"C:\Local").StartsWith(@"E:\FastSSD"));
 
+        // --- v0.5.1 Tencent COS default endpoint ---
+        var cosDefault = new DriveConfig { Name = "COS", Type = StorageType.TencentCos, DriveLetter = "Q", AccessKey = "ak", SecretKey = "sk", Bucket = "b-123" };
+        Check("tencent cos validates without manual endpoint", !cosDefault.Validate().Any());
+        Check("tencent cos defaults to ap-guangzhou endpoint",
+            Core.BuildRcloneConf(new[] { cosDefault }).Contains("endpoint = https://cos.ap-guangzhou.myqcloud.com"));
+        var cosSh = cosDefault.Clone(); cosSh.Region = "ap-shanghai";
+        Check("tencent cos derives endpoint from region",
+            Core.TencentCosEndpoint(cosSh) == "https://cos.ap-shanghai.myqcloud.com");
+
         Console.WriteLine($"SunDrive self-test: {_passed} passed, {_failed} failed");
         return _failed == 0 ? 0 : 1;
     }

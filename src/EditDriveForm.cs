@@ -266,7 +266,7 @@ public sealed class EditDriveForm : Form
                 tb.BrowseButtonText = "浏览";
                 tb.BrowseClicked += (_, _) => BrowseKeyFile(tb);
             }
-            if (key is "AccountId" or "Endpoint" or "AccessKey" or "SecretKey")
+            if (key is "AccountId" or "Endpoint" or "Region" or "AccessKey" or "SecretKey")
                 tb.TextChangedInner += (_, _) => ScheduleBucketLoad();
             AddRow(conn, key, label, tb);
         }
@@ -630,7 +630,7 @@ public sealed class EditDriveForm : Form
             => $"提示：点击「浏览器授权登录」并在官方页面确认授权，令牌会自动回填并经 Windows DPAPI 加密保存。",
         StorageType.Koofr => "提示：Koofr 请在后台 Preferences → Password 生成应用专用密码填入下方密码框。",
         StorageType.AliyunOss => "提示：Endpoint 示例 https://oss-cn-hangzhou.aliyuncs.com，填好 Access Key 后会自动列出桶名。",
-        StorageType.TencentCos => "提示：Endpoint 示例 https://cos.ap-shanghai.myqcloud.com，填好 SecretId / SecretKey 后会自动列出桶名。",
+        StorageType.TencentCos => "提示：Endpoint 可留空（默认 cos.ap-guangzhou.myqcloud.com；填写 Region 如 ap-shanghai / ap-hongkong 后自动生成对应地域地址），填好 SecretId / SecretKey 后自动列出桶名。",
         StorageType.BackblazeB2 => "提示：Access Key 填 B2 的 keyID，Secret Key 填 applicationKey，填好后会自动列出桶名。",
         _ => "",
     };
@@ -668,7 +668,7 @@ public sealed class EditDriveForm : Form
             epTb.Placeholder = type switch
             {
                 StorageType.AliyunOss => "https://oss-cn-hangzhou.aliyuncs.com",
-                StorageType.TencentCos => "https://cos.ap-shanghai.myqcloud.com",
+                StorageType.TencentCos => "可留空（默认 cos.ap-guangzhou.myqcloud.com，或按 Region 自动生成）",
                 StorageType.CloudflareR2 => "可留空（根据账号 ID 自动生成）",
                 StorageType.AwsS3 => "可留空（AWS 官方自动根据 Region 路由）",
                 _ => "https://s3.example.com",
@@ -826,12 +826,13 @@ public sealed class EditDriveForm : Form
         if (!StorageTypeNames.IsObjectStorage(type)) return false;
         var account = TextOf("AccountId");
         var endpoint = TextOf("Endpoint");
+        var region = TextOf("Region");
         var access = TextOf("AccessKey");
         var secret = TextOf("SecretKey");
         if (access.Length == 0 || secret.Length == 0) return false;
         if (type == StorageType.CloudflareR2 && account.Length == 0 && endpoint.Length == 0) return false;
-        if (type is StorageType.AliyunOss or StorageType.TencentCos && endpoint.Length == 0) return false;
-        signature = string.Join("|", type, account, endpoint, access, secret);
+        if (type == StorageType.AliyunOss && endpoint.Length == 0) return false;
+        signature = string.Join("|", type, account, endpoint, region, access, secret);
         return true;
     }
 

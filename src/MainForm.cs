@@ -13,7 +13,7 @@ namespace SunDrive;
 
 public sealed class MainForm : Form
 {
-    public const string AppVersion = "v0.5.0";
+    public const string AppVersion = "v0.5.1";
     private const int MaxLogLines = 800;
 
     private readonly RcloneManager _manager = new();

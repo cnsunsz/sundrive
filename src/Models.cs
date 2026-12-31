@@ -202,8 +202,8 @@ public sealed class DriveConfig
                 if (string.IsNullOrWhiteSpace(AccessKey)) yield return "需要填写 Access Key ID";
                 if (string.IsNullOrWhiteSpace(SecretKey)) yield return "需要填写 Secret Access Key";
                 if (string.IsNullOrWhiteSpace(Bucket)) yield return "需要填写桶名";
-                if (Type is StorageType.AliyunOss or StorageType.TencentCos && string.IsNullOrWhiteSpace(Endpoint))
-                    yield return "需要填写 Endpoint（例如 https://oss-cn-hangzhou.aliyuncs.com）";
+                if (Type == StorageType.AliyunOss && string.IsNullOrWhiteSpace(Endpoint))
+                    yield return "阿里云 OSS 需要填写 Endpoint（例如 https://oss-cn-hangzhou.aliyuncs.com）";
                 break;
 
             case StorageType.BackblazeB2:

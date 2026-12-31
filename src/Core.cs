@@ -144,7 +144,7 @@ public static class Core
                     sb.AppendLine("env_auth = false");
                     sb.AppendLine($"access_key_id = {CleanIni(d.AccessKey)}");
                     sb.AppendLine($"secret_access_key = {CleanIni(d.SecretKey)}");
-                    if (!string.IsNullOrWhiteSpace(d.Endpoint)) sb.AppendLine($"endpoint = {CleanIni(d.Endpoint)}");
+                    sb.AppendLine($"endpoint = {CleanIni(TencentCosEndpoint(d))}");
                     if (!string.IsNullOrWhiteSpace(d.Region)) sb.AppendLine($"region = {CleanIni(d.Region)}");
                     sb.AppendLine("no_check_bucket = true");
                     break;
@@ -263,6 +263,15 @@ public static class Core
         !string.IsNullOrWhiteSpace(d.Endpoint)
             ? CleanIni(d.Endpoint)
             : $"https://{CleanIni(d.AccountId)}.r2.cloudflarestorage.com";
+
+    public static string TencentCosEndpoint(DriveConfig d)
+    {
+        if (!string.IsNullOrWhiteSpace(d.Endpoint)) return CleanIni(d.Endpoint);
+        var region = CleanIni(d.Region);
+        return region.Length > 0
+            ? $"https://cos.{region}.myqcloud.com"
+            : "https://cos.ap-guangzhou.myqcloud.com";
+    }
 
     private static string DetectWebDavVendor(string url)
     {
