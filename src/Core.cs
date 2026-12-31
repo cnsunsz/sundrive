@@ -268,7 +268,7 @@ public static class Core
             "--transfers", "8",
             "--checkers", "16",
             "--contimeout", "15s",
-            "--timeout", "60s",
+            "--timeout", "5m",
             "--low-level-retries", "3",
             "--retries", "2",
             "--stats", "1s",
@@ -279,6 +279,11 @@ public static class Core
         {
             args.Add("--s3-chunk-size");
             args.Add("64M");
+            args.Add("--s3-copy-cutoff");
+            args.Add("500M");
+            args.Add("--s3-upload-concurrency");
+            args.Add("8");
+            args.Add("--s3-disable-checksum");
             args.Add("--no-modtime");
             args.Add("--no-checksum");
         }
@@ -334,7 +339,7 @@ public static class Core
             "--file-perms", "0777",
             "--dir-perms", "0777",
             "--contimeout", "15s",
-            "--timeout", "45s",
+            "--timeout", "5m",
             "--low-level-retries", "3",
             "--retries", "2",
         };
@@ -357,6 +362,11 @@ public static class Core
         {
             args.Add("--s3-chunk-size");
             args.Add("64M");
+            args.Add("--s3-copy-cutoff");
+            args.Add("500M");
+            args.Add("--s3-upload-concurrency");
+            args.Add("8");
+            args.Add("--s3-disable-checksum");
             args.Add("--no-modtime");
             args.Add("--no-checksum");
         }

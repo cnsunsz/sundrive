@@ -257,6 +257,14 @@ public static class SelfTest
         Check("mount args include --no-check-certificate when SkipTlsVerify is true",
             tlsArgs.Contains("--no-check-certificate"));
 
+        // --- v0.4.2 >5GB R2/S3 parallel multipart server-side copy ---
+        Check("r2 mount args tune >5GB parallel multipart copy",
+            args.Contains("--s3-copy-cutoff") &&
+            args[args.IndexOf("--s3-copy-cutoff") + 1] == "500M" &&
+            args.Contains("--s3-upload-concurrency") &&
+            args.Contains("--s3-disable-checksum") &&
+            args[args.IndexOf("--timeout") + 1] == "5m");
+
         Console.WriteLine($"SunDrive self-test: {_passed} passed, {_failed} failed");
         return _failed == 0 ? 0 : 1;
     }
