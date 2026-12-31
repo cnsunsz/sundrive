@@ -133,6 +133,31 @@ public static class SelfTest
         var dup = Core.ParseBucketList(lsd + "          -1 2026-01-02 00:00:00        -1 my-bucket\n");
         Check("parse buckets dedupes", dup.Count == 3);
 
+        // --- v0.2.1 mount robustness ---
+        var rcArgs = Core.BuildMountArgs(r2, "conf", rcPort: 5572, rcPass: "pw123");
+        Check("mount args rc enabled", rcArgs.Contains("--rc") &&
+              rcArgs[rcArgs.IndexOf("--rc-addr") + 1] == "127.0.0.1:5572" &&
+              rcArgs[rcArgs.IndexOf("--rc-pass") + 1] == "pw123");
+        Check("mount args no rc by default", !args.Contains("--rc"));
+        var backslash = r2.Clone(); backslash.RemotePath = @"\videos\2026\";
+        Check("remote path backslashes normalized",
+            Core.RemoteTarget(backslash) == $"{backslash.RemoteName}:my-bucket/videos/2026",
+            Core.RemoteTarget(backslash));
+        var badCache = r2.Clone(); badCache.CacheMaxSize = "fifty";
+        Check("validate bad cache size", badCache.Validate().Any(e => e.Contains("缓存")));
+        var badPort = ftp.Clone(); badPort.Port = 70000;
+        Check("validate bad port", badPort.Validate().Any(e => e.Contains("端口")));
+        var badUrl = dav.Clone(); badUrl.Url = "dav.example.com";
+        Check("validate webdav url scheme", badUrl.Validate().Any(e => e.Contains("URL")));
+        // config with nulls / undecryptable secret must not crash
+        var broken = Core.DeserializeConfig(
+            "{\"Drives\":[{\"Name\":\"x\",\"DriveLetter\":\"r\",\"SecretKey\":\"enc:not-base64!!\",\"Password\":null}]}",
+            s2 => throw new Exception("dpapi fail"));
+        Check("deserialize tolerates nulls + bad secret",
+            broken.Drives.Count == 1 && broken.Drives[0].SecretKey == "" &&
+            broken.Drives[0].Password == "" && broken.Drives[0].DriveLetter == "R" &&
+            broken.Drives[0].CacheMaxSize == "50G");
+
         Console.WriteLine($"SunDrive self-test: {_passed} passed, {_failed} failed");
         return _failed == 0 ? 0 : 1;
     }
