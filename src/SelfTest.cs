@@ -158,6 +158,41 @@ public static class SelfTest
             broken.Drives[0].Password == "" && broken.Drives[0].DriveLetter == "R" &&
             broken.Drives[0].CacheMaxSize == "50G");
 
+        // --- v0.3.0 bug fixes & optimizations ---
+        var dirtyR2 = r2.Clone();
+        dirtyR2.AccessKey = "  AKID \r\n";
+        dirtyR2.SecretKey = "secret\n";
+        dirtyR2.AccountId = "  abc123  ";
+        var dirtyConf = Core.BuildRcloneConf(new[] { dirtyR2 });
+        Check("ini values trimmed and newline-stripped",
+            dirtyConf.Contains("access_key_id = AKID") &&
+            dirtyConf.Contains("secret_access_key = secret") &&
+            dirtyConf.Contains("endpoint = https://abc123.r2.cloudflarestorage.com"));
+
+        Check("volume name sanitized",
+            Core.SanitizeVolumeName("My:Cloud/Drive*?") == "SunDrive-MyCloudDrive" &&
+            Core.SanitizeVolumeName("我的R2") == "SunDrive-我的R2");
+
+        var davWithStaleEndpoint = dav.Clone();
+        davWithStaleEndpoint.Endpoint = "not-a-url";
+        Check("stale endpoint ignored for webdav validation",
+            !davWithStaleEndpoint.Validate().Any(),
+            string.Join(";", davWithStaleEndpoint.Validate()));
+
+        var gbCache = r2.Clone(); gbCache.CacheMaxSize = "50GB";
+        Check("validate accepts 50GB cache size", !gbCache.Validate().Any());
+
+        Check("format bytes & speed",
+            Core.FormatBytes(1024 * 1024) == "1 MB" &&
+            Core.FormatSpeed(0) == "空闲" &&
+            Core.FormatSpeed(2048) == "2 KB/s");
+
+        var darkCfg = new AppConfig { DarkMode = true, LogExpanded = false, Drives = new List<DriveConfig> { r2 } };
+        var darkJson = Core.SerializeConfig(darkCfg, Protect);
+        var darkBack = Core.DeserializeConfig(darkJson, Unprotect);
+        Check("config persists dark mode & log expanded",
+            darkBack.DarkMode && !darkBack.LogExpanded);
+
         Console.WriteLine($"SunDrive self-test: {_passed} passed, {_failed} failed");
         return _failed == 0 ? 0 : 1;
     }

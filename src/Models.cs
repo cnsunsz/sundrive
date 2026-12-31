@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using System.Text.RegularExpressions;
 
 namespace SunDrive;
 
@@ -24,6 +25,16 @@ public static class StorageTypeNames
         _ => t.ToString(),
     };
 
+    public static string ShortBadge(StorageType t) => t switch
+    {
+        StorageType.CloudflareR2 => "R2",
+        StorageType.S3Compatible => "S3",
+        StorageType.WebDav => "DAV",
+        StorageType.Sftp => "SFTP",
+        StorageType.Ftp => "FTP",
+        _ => "云盘",
+    };
+
     public static bool IsObjectStorage(StorageType t) =>
         t is StorageType.CloudflareR2 or StorageType.S3Compatible;
 }
@@ -32,6 +43,9 @@ public static class StorageTypeNames
 /// they are encrypted (DPAPI on Windows) only when written to drives.json.</summary>
 public sealed class DriveConfig
 {
+    private static readonly Regex CacheSizeRegex = new(
+        @"^(?i)(off|\d+(\.\d+)?([kmgt]i?b?|b)?)$", RegexOptions.Compiled);
+
     public string Id { get; set; } = Guid.NewGuid().ToString("N");
     public string Name { get; set; } = "";
     public StorageType Type { get; set; } = StorageType.CloudflareR2;
@@ -70,14 +84,14 @@ public sealed class DriveConfig
             DriveLetter[0] < 'C' || DriveLetter[0] > 'Z')
             yield return "盘符必须是 C-Z 之间的一个字母";
         if (Port < 0 || Port > 65535) yield return "端口必须在 0-65535 之间";
-        if (!string.IsNullOrWhiteSpace(CacheMaxSize) &&
-            !System.Text.RegularExpressions.Regex.IsMatch(CacheMaxSize.Trim(),
-                @"^(?i)(off|\d+(\.\d+)?[kmgt]?)$"))
+        if (!string.IsNullOrWhiteSpace(CacheMaxSize) && !CacheSizeRegex.IsMatch(CacheMaxSize.Trim()))
             yield return "本地缓存上限格式不对，示例：50G、500M、off";
-        if (!string.IsNullOrWhiteSpace(Endpoint) &&
+
+        if (StorageTypeNames.IsObjectStorage(Type) && !string.IsNullOrWhiteSpace(Endpoint) &&
             !Endpoint.Trim().StartsWith("http://", StringComparison.OrdinalIgnoreCase) &&
             !Endpoint.Trim().StartsWith("https://", StringComparison.OrdinalIgnoreCase))
             yield return "Endpoint 需要以 http:// 或 https:// 开头";
+
         switch (Type)
         {
             case StorageType.CloudflareR2:
@@ -111,4 +125,6 @@ public sealed class AppConfig
 {
     public List<DriveConfig> Drives { get; set; } = new();
     public bool StartWithWindows { get; set; }
+    public bool DarkMode { get; set; }
+    public bool LogExpanded { get; set; } = true;
 }

@@ -4,6 +4,7 @@ using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
 using System.Text.Json.Serialization;
+using System.Text.RegularExpressions;
 
 namespace SunDrive;
 
@@ -28,6 +29,10 @@ public static class Core
         0xf4, 0xde, 0x16, 0x2b, 0x8b, 0x95, 0xf6, 0x38,
     };
 
+    private static readonly Regex BucketLineRegex = new(
+        @"^\s*-?\d+\s+\d{4}-\d{2}-\d{2}\s+\d{2}:\d{2}:\d{2}(?:\.\d+)?\s+-?\d+\s+(.+?)\s*$",
+        RegexOptions.Compiled);
+
     public static string Obscure(string plaintext)
     {
         if (string.IsNullOrEmpty(plaintext)) return "";
@@ -46,6 +51,7 @@ public static class Core
         var s = obscured.Replace('-', '+').Replace('_', '/');
         s = s.PadRight(s.Length + (4 - s.Length % 4) % 4, '=');
         var buf = Convert.FromBase64String(s);
+        if (buf.Length < 16) return "";
         var iv = buf[..16];
         var plain = AesCtr(ObscureKey, iv, buf[16..]);
         return Encoding.UTF8.GetString(plain);
@@ -72,6 +78,27 @@ public static class Core
         return result;
     }
 
+    /// <summary>Strip CR/LF and outer whitespace so pasted values cannot break INI lines.</summary>
+    private static string CleanIni(string value) =>
+        (value ?? "").Replace("\r", "").Replace("\n", "").Trim();
+
+    /// <summary>Sanitize Windows volume name: remove invalid chars and trim length.</summary>
+    public static string SanitizeVolumeName(string name)
+    {
+        var cleaned = CleanIni(name);
+        if (cleaned.Length == 0) return "SunDrive";
+        var sb = new StringBuilder("SunDrive-");
+        foreach (var ch in cleaned)
+        {
+            if (ch is '\\' or '/' or ':' or '*' or '?' or '"' or '<' or '>' or '|') continue;
+            if (char.IsControl(ch)) continue;
+            sb.Append(ch);
+        }
+        var res = sb.ToString().TrimEnd('-', ' ');
+        if (res.Length > 32) res = res[..32];
+        return res.Length == 0 ? "SunDrive" : res;
+    }
+
     // ---------- rclone.conf ----------
     public static string BuildRcloneConf(IEnumerable<DriveConfig> drives)
     {
@@ -86,9 +113,9 @@ public static class Core
                 case StorageType.CloudflareR2:
                     sb.AppendLine("type = s3");
                     sb.AppendLine("provider = Cloudflare");
-                    sb.AppendLine($"access_key_id = {d.AccessKey}");
-                    sb.AppendLine($"secret_access_key = {d.SecretKey}");
-                    sb.AppendLine($"endpoint = {R2Endpoint(d)}");
+                    sb.AppendLine($"access_key_id = {CleanIni(d.AccessKey)}");
+                    sb.AppendLine($"secret_access_key = {CleanIni(d.SecretKey)}");
+                    sb.AppendLine($"endpoint = {CleanIni(R2Endpoint(d))}");
                     sb.AppendLine("acl = private");
                     sb.AppendLine("no_check_bucket = true");
                     break;
@@ -96,32 +123,32 @@ public static class Core
                     sb.AppendLine("type = s3");
                     sb.AppendLine("provider = Other");
                     sb.AppendLine("env_auth = false");
-                    sb.AppendLine($"access_key_id = {d.AccessKey}");
-                    sb.AppendLine($"secret_access_key = {d.SecretKey}");
-                    if (!string.IsNullOrWhiteSpace(d.Endpoint)) sb.AppendLine($"endpoint = {d.Endpoint.Trim()}");
-                    if (!string.IsNullOrWhiteSpace(d.Region)) sb.AppendLine($"region = {d.Region.Trim()}");
+                    sb.AppendLine($"access_key_id = {CleanIni(d.AccessKey)}");
+                    sb.AppendLine($"secret_access_key = {CleanIni(d.SecretKey)}");
+                    if (!string.IsNullOrWhiteSpace(d.Endpoint)) sb.AppendLine($"endpoint = {CleanIni(d.Endpoint)}");
+                    if (!string.IsNullOrWhiteSpace(d.Region)) sb.AppendLine($"region = {CleanIni(d.Region)}");
                     sb.AppendLine("acl = private");
                     break;
                 case StorageType.WebDav:
                     sb.AppendLine("type = webdav");
-                    sb.AppendLine($"url = {d.Url.Trim()}");
+                    sb.AppendLine($"url = {CleanIni(d.Url)}");
                     sb.AppendLine("vendor = other");
-                    if (!string.IsNullOrWhiteSpace(d.Username)) sb.AppendLine($"user = {d.Username}");
+                    if (!string.IsNullOrWhiteSpace(d.Username)) sb.AppendLine($"user = {CleanIni(d.Username)}");
                     if (!string.IsNullOrEmpty(d.Password)) sb.AppendLine($"pass = {Obscure(d.Password)}");
                     break;
                 case StorageType.Sftp:
                     sb.AppendLine("type = sftp");
-                    sb.AppendLine($"host = {d.Host.Trim()}");
+                    sb.AppendLine($"host = {CleanIni(d.Host)}");
                     if (d.Port > 0) sb.AppendLine($"port = {d.Port}");
-                    sb.AppendLine($"user = {d.Username}");
-                    if (!string.IsNullOrWhiteSpace(d.KeyFile)) sb.AppendLine($"key_file = {d.KeyFile.Trim()}");
+                    sb.AppendLine($"user = {CleanIni(d.Username)}");
+                    if (!string.IsNullOrWhiteSpace(d.KeyFile)) sb.AppendLine($"key_file = {CleanIni(d.KeyFile)}");
                     else if (!string.IsNullOrEmpty(d.Password)) sb.AppendLine($"pass = {Obscure(d.Password)}");
                     break;
                 case StorageType.Ftp:
                     sb.AppendLine("type = ftp");
-                    sb.AppendLine($"host = {d.Host.Trim()}");
+                    sb.AppendLine($"host = {CleanIni(d.Host)}");
                     if (d.Port > 0) sb.AppendLine($"port = {d.Port}");
-                    sb.AppendLine($"user = {d.Username}");
+                    sb.AppendLine($"user = {CleanIni(d.Username)}");
                     if (!string.IsNullOrEmpty(d.Password)) sb.AppendLine($"pass = {Obscure(d.Password)}");
                     break;
             }
@@ -136,11 +163,9 @@ public static class Core
     {
         var buckets = new List<string>();
         if (string.IsNullOrWhiteSpace(output)) return buckets;
-        var rx = new System.Text.RegularExpressions.Regex(
-            @"^\s*-?\d+\s+\d{4}-\d{2}-\d{2}\s+\d{2}:\d{2}:\d{2}(?:\.\d+)?\s+-?\d+\s+(.+?)\s*$");
         foreach (var line in output.Split('\n'))
         {
-            var m = rx.Match(line.TrimEnd('\r'));
+            var m = BucketLineRegex.Match(line.TrimEnd('\r'));
             if (m.Success)
             {
                 var name = m.Groups[1].Value.Trim();
@@ -152,8 +177,8 @@ public static class Core
 
     public static string R2Endpoint(DriveConfig d) =>
         !string.IsNullOrWhiteSpace(d.Endpoint)
-            ? d.Endpoint.Trim()
-            : $"https://{d.AccountId.Trim()}.r2.cloudflarestorage.com";
+            ? CleanIni(d.Endpoint)
+            : $"https://{CleanIni(d.AccountId)}.r2.cloudflarestorage.com";
 
     /// <summary>rclone remote path, e.g. sundrive_ab12:bucket/sub/dir</summary>
     public static string RemoteTarget(DriveConfig d)
@@ -161,16 +186,33 @@ public static class Core
         var path = (d.RemotePath ?? "").Trim().Replace('\\', '/').Trim('/');
         if (StorageTypeNames.IsObjectStorage(d.Type))
         {
-            var target = $"{d.RemoteName}:{d.Bucket.Trim()}";
+            var bucket = CleanIni(d.Bucket);
+            var target = $"{d.RemoteName}:{bucket}";
             return path.Length > 0 ? $"{target}/{path}" : target;
         }
         return path.Length > 0 ? $"{d.RemoteName}:{path}" : $"{d.RemoteName}:";
     }
 
+    /// <summary>Human-readable endpoint/target summary for display in the UI.</summary>
+    public static string FriendlyEndpoint(DriveConfig d)
+    {
+        return d.Type switch
+        {
+            StorageType.CloudflareR2 => string.IsNullOrWhiteSpace(d.Bucket)
+                ? R2Endpoint(d) : $"{d.Bucket.Trim()}{(string.IsNullOrWhiteSpace(d.RemotePath) ? "" : "/" + d.RemotePath.Trim().Replace('\\', '/').Trim('/'))}",
+            StorageType.S3Compatible => string.IsNullOrWhiteSpace(d.Bucket)
+                ? CleanIni(d.Endpoint) : $"{d.Bucket.Trim()}{(string.IsNullOrWhiteSpace(d.RemotePath) ? "" : "/" + d.RemotePath.Trim().Replace('\\', '/').Trim('/'))}",
+            StorageType.WebDav => CleanIni(d.Url),
+            StorageType.Sftp or StorageType.Ftp =>
+                $"{CleanIni(d.Host)}{(d.Port > 0 ? ":" + d.Port : "")}{(string.IsNullOrWhiteSpace(d.RemotePath) ? "" : "/" + d.RemotePath.Trim().Replace('\\', '/').Trim('/'))}",
+            _ => RemoteTarget(d),
+        };
+    }
+
     // ---------- mount arguments ----------
     /// <summary>Mount arguments. When rcPort &gt; 0, rclone's local RC API is
     /// enabled on 127.0.0.1 so SunDrive can ask it to unmount gracefully
-    /// (flushing the VFS write cache) instead of killing the process.</summary>
+    /// (flushing the VFS write cache) and query live transfer stats.</summary>
     public static List<string> BuildMountArgs(DriveConfig d, string rcloneConfPath,
         int rcPort = 0, string rcPass = null)
     {
@@ -186,7 +228,7 @@ public static class Core
             "--dir-cache-time", "5m",
             "--buffer-size", "64M",
             "--transfers", "4",
-            "--volname", "SunDrive-" + d.Name,
+            "--volname", SanitizeVolumeName(d.Name),
             "--vfs-write-back", "5s",
         };
         if (rcPort > 0)
@@ -208,6 +250,28 @@ public static class Core
         return args;
     }
 
+    // ---------- formatting helpers ----------
+    public static string FormatBytes(long bytes)
+    {
+        if (bytes < 0) bytes = 0;
+        string[] units = { "B", "KB", "MB", "GB", "TB" };
+        double val = bytes;
+        int idx = 0;
+        while (val >= 1024 && idx < units.Length - 1)
+        {
+            val /= 1024;
+            idx++;
+        }
+        return idx == 0 ? $"{bytes} B" : $"{val:0.##} {units[idx]}";
+    }
+
+    public static string FormatSpeed(double bytesPerSec)
+    {
+        if (double.IsNaN(bytesPerSec) || double.IsInfinity(bytesPerSec) || bytesPerSec <= 0.5)
+            return "空闲";
+        return FormatBytes((long)Math.Round(bytesPerSec)) + "/s";
+    }
+
     // ---------- config serialization ----------
     // Secret fields are passed through protect/unprotect delegates. On Windows
     // the app supplies DPAPI; tests supply identity / fake functions.
@@ -221,7 +285,12 @@ public static class Core
 
     public static string SerializeConfig(AppConfig config, Func<string, string> protect)
     {
-        var copy = new AppConfig { StartWithWindows = config.StartWithWindows };
+        var copy = new AppConfig
+        {
+            StartWithWindows = config.StartWithWindows,
+            DarkMode = config.DarkMode,
+            LogExpanded = config.LogExpanded,
+        };
         foreach (var d in config.Drives)
         {
             var c = d.Clone();
@@ -249,7 +318,8 @@ public static class Core
             d.Username ??= ""; d.KeyFile ??= ""; d.RemotePath ??= "";
             d.CacheMaxSize = string.IsNullOrWhiteSpace(d.CacheMaxSize) ? "50G" : d.CacheMaxSize;
             d.DriveLetter = (d.DriveLetter ?? "R").Trim().ToUpperInvariant();
-            if (d.DriveLetter.Length != 1) d.DriveLetter = "R";
+            if (d.DriveLetter.Length != 1 || d.DriveLetter[0] < 'C' || d.DriveLetter[0] > 'Z')
+                d.DriveLetter = "R";
             d.SecretKey = UnprotectField(d.SecretKey, unprotect, onSecretError);
             d.Password = UnprotectField(d.Password, unprotect, onSecretError);
         }

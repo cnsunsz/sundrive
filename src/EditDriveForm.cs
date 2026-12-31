@@ -1,55 +1,69 @@
 using System;
 using System.Collections.Generic;
-using System.Diagnostics;
 using System.Drawing;
-using System.IO;
 using System.Linq;
+using System.Threading;
 using System.Threading.Tasks;
 using System.Windows.Forms;
 
 namespace SunDrive;
 
-/// <summary>Add / edit one storage. iOS-style grouped cards; fields shown
-/// depend on the storage type. For R2/S3 the bucket field is an editable
-/// dropdown that auto-loads the account's bucket list via `rclone lsd`.
-///
-/// Layout is fully explicit (absolute bounds computed in LayoutContent,
-/// scaled by DeviceDpi). No AutoSize/Flow/Table containers: v0.2.0 used
-/// AutoSize cards around a percent-column TableLayoutPanel whose rows were
-/// all Dock=Fill, so the preferred width computed to ~0 and the cards
-/// collapsed into narrow strips on real machines.</summary>
+/// <summary>Modern add/edit storage dialog with explicit DPI scaling, working-area
+/// height clamping, native placeholders, password visibility toggle, private-key
+/// file picker, automatic R2/S3 bucket listing, and one-click connection test
+/// across all storage backends.</summary>
 public sealed class EditDriveForm : Form
 {
     private readonly DriveConfig _drive;
     private readonly HashSet<string> _usedLetters;
     private readonly string _originalLetter;
+    private readonly RcloneManager _manager;
     private readonly Dictionary<string, Control> _fields = new();
     private readonly Dictionary<string, Row> _rows = new();
     private readonly List<Section> _sections = new();
+
     private readonly ComboBox _typeBox = new() { DropDownStyle = ComboBoxStyle.DropDownList, IntegralHeight = false };
     private readonly ComboBox _letterBox = new() { DropDownStyle = ComboBoxStyle.DropDownList, IntegralHeight = false };
     private readonly ComboBox _bucketBox = new() { DropDownStyle = ComboBoxStyle.DropDown, IntegralHeight = false };
-    private readonly PillButton _loadBucketsBtn = new() { Text = "加载桶列表" };
+    private readonly RoundedComboHost _typeHost;
+    private readonly RoundedComboHost _letterHost;
+    private readonly RoundedComboHost _bucketHost;
+
+    private readonly PillButton _loadBucketsBtn = new() { Text = "刷新桶列表", Variant = ButtonVariant.Secondary, Glyph = GlyphKind.Refresh };
     private readonly Label _bucketStatus = new()
     {
-        Font = Theme.Caption, ForeColor = Theme.TextSecondary, AutoSize = false,
-        BackColor = Theme.Card, Visible = false,
+        Font = Theme.Caption,
+        ForeColor = Theme.TextSecondary,
+        AutoSize = false,
+        BackColor = Theme.Card,
+        Visible = false,
         TextAlign = ContentAlignment.MiddleLeft,
     };
-    private readonly Timer _debounce = new() { Interval = 800 };
+
+    private readonly System.Windows.Forms.Timer _debounce = new() { Interval = 800 };
+    private CancellationTokenSource _probeCts;
     private string _lastAutoSignature = "";
     private bool _loadingBuckets;
+    private bool _testingConn;
     private bool _layingOut;
 
-    private Panel _header, _scroll, _content, _buttons;
-    private PillButton _okBtn, _cancelBtn;
+    private readonly Panel _header;
+    private readonly Label _titleLbl;
+    private readonly Label _subLbl;
+    private readonly Panel _scroll;
+    private readonly Panel _content;
+    private readonly Panel _footer;
+    private readonly Label _testStatusLbl;
+    private readonly PillButton _testBtn;
+    private readonly PillButton _okBtn;
+    private readonly PillButton _cancelBtn;
 
     private sealed class Row
     {
         public string Key;
         public Panel Panel;
         public Label Label;
-        public Control Control;      // main input (null for bucket row)
+        public Control Control;
         public bool IsBucket;
         public bool Visible = true;
     }
@@ -61,132 +75,200 @@ public sealed class EditDriveForm : Form
         public List<Row> Rows = new();
     }
 
-    private static readonly (string Key, string Label, bool Secret, StorageType[] Types)[] FieldDefs =
+    private static readonly (string Key, string Label, string Placeholder, bool Secret, StorageType[] Types)[] FieldDefs =
     {
-        ("AccountId", "账号 ID（R2）", false, new[] { StorageType.CloudflareR2 }),
-        ("Endpoint", "Endpoint（可空）", false, new[] { StorageType.CloudflareR2, StorageType.S3Compatible }),
-        ("Region", "Region（可空）", false, new[] { StorageType.S3Compatible }),
-        ("AccessKey", "Access Key ID", false, new[] { StorageType.CloudflareR2, StorageType.S3Compatible }),
-        ("SecretKey", "Secret Access Key", true, new[] { StorageType.CloudflareR2, StorageType.S3Compatible }),
-        ("Url", "URL", false, new[] { StorageType.WebDav }),
-        ("Host", "主机", false, new[] { StorageType.Sftp, StorageType.Ftp }),
-        ("Port", "端口（0=默认）", false, new[] { StorageType.Sftp, StorageType.Ftp }),
-        ("Username", "用户名", false, new[] { StorageType.WebDav, StorageType.Sftp, StorageType.Ftp }),
-        ("Password", "密码", true, new[] { StorageType.WebDav, StorageType.Sftp, StorageType.Ftp }),
-        ("KeyFile", "私钥路径（可空）", false, new[] { StorageType.Sftp }),
+        ("AccountId", "账号 ID（R2）", "32 位 Cloudflare Account ID", false, new[] { StorageType.CloudflareR2 }),
+        ("Endpoint",  "Endpoint（可空）", "https://...", false, new[] { StorageType.CloudflareR2, StorageType.S3Compatible }),
+        ("Region",    "Region（可空）", "例如 us-east-1 或 auto", false, new[] { StorageType.S3Compatible }),
+        ("AccessKey", "Access Key ID", "粘贴 Access Key ID", false, new[] { StorageType.CloudflareR2, StorageType.S3Compatible }),
+        ("SecretKey", "Secret Access Key", "粘贴 Secret Access Key", true, new[] { StorageType.CloudflareR2, StorageType.S3Compatible }),
+        ("Url",       "WebDAV 地址", "https://dav.example.com/dav", false, new[] { StorageType.WebDav }),
+        ("Host",      "服务器主机", "例如 192.168.1.10 或 nas.example.com", false, new[] { StorageType.Sftp, StorageType.Ftp }),
+        ("Port",      "端口（0=默认）", "SFTP 默认 22，FTP 默认 21", false, new[] { StorageType.Sftp, StorageType.Ftp }),
+        ("Username",  "用户名", "输入登录用户名", false, new[] { StorageType.WebDav, StorageType.Sftp, StorageType.Ftp }),
+        ("Password",  "密码", "输入登录密码", true, new[] { StorageType.WebDav, StorageType.Sftp, StorageType.Ftp }),
+        ("KeyFile",   "私钥路径（可空）", "例如 C:\\Users\\...\\.ssh\\id_ed25519", false, new[] { StorageType.Sftp }),
     };
 
-    /// <summary>Design-unit -> device pixels at the current DPI.</summary>
-    private int U(double v) => (int)Math.Round(v * DeviceDpi / 96.0);
+    private int U(double v) => Theme.Scale(this, v);
 
-    public EditDriveForm(DriveConfig drive, IEnumerable<string> usedLetters)
+    public EditDriveForm(DriveConfig drive, IEnumerable<string> usedLetters, RcloneManager manager)
     {
         _drive = drive;
         _usedLetters = new HashSet<string>(usedLetters, StringComparer.OrdinalIgnoreCase);
         _originalLetter = drive.DriveLetter;
-        Text = string.IsNullOrWhiteSpace(drive.Name) ? "添加存储" : "编辑存储";
-        ClientSize = new Size(660, 800);
-        MinimumSize = new Size(600, 600);
+        _manager = manager;
+
+        bool isNew = string.IsNullOrWhiteSpace(drive.Name);
+        Text = isNew ? "添加云存储" : "编辑云存储";
         StartPosition = FormStartPosition.CenterParent;
         MinimizeBox = false;
         MaximizeBox = false;
         Theme.ApplyForm(this);
         Icon = Theme.LoadAppIcon();
 
-        // ---- header ----
-        _header = new Panel { Dock = DockStyle.Top, Height = 72, BackColor = Theme.Background };
-        _header.Controls.Add(new Label
-        {
-            Text = Text, Font = Theme.Font(22f, FontStyle.Bold), ForeColor = Theme.TextPrimary,
-            AutoSize = true, Location = new Point(20, 14),
-        });
+        // Clamp window size safely to screen working area at any DPI
+        var wa = Screen.FromPoint(Cursor.Position).WorkingArea;
+        int initW = Math.Min(U(660), wa.Width - U(40));
+        int initH = Math.Min(U(740), wa.Height - U(48));
+        ClientSize = new Size(initW, initH);
+        MinimumSize = new Size(Math.Min(U(560), wa.Width - U(40)), Math.Min(U(500), wa.Height - U(48)));
 
-        // ---- scrollable content (explicit layout, see LayoutContent) ----
+        // ---- Header ----
+        _header = new Panel { Dock = DockStyle.Top, BackColor = Theme.Background };
+        _titleLbl = new Label
+        {
+            Text = Text,
+            Font = Theme.Font(18f, FontStyle.Bold),
+            ForeColor = Theme.TextPrimary,
+            BackColor = Theme.Background,
+            AutoSize = true,
+        };
+        _subLbl = new Label
+        {
+            Text = isNew ? "配置云存储连接，支持测试连接与自动读取 R2 / S3 桶列表" : $"正在编辑「{drive.Name}」({drive.DriveLetter}:)",
+            Font = Theme.Caption,
+            ForeColor = Theme.TextSecondary,
+            BackColor = Theme.Background,
+            AutoSize = true,
+        };
+        _header.Controls.Add(_titleLbl);
+        _header.Controls.Add(_subLbl);
+
+        // ---- Scrollable Content ----
         _scroll = new Panel { Dock = DockStyle.Fill, AutoScroll = true, BackColor = Theme.Background };
-        _content = new Panel { Location = new Point(0, 0), BackColor = Theme.Background };
+        Theme.ApplyNativeDarkTheme(_scroll);
+        _content = new Panel { Location = Point.Empty, BackColor = Theme.Background };
         _scroll.Controls.Add(_content);
         _scroll.Resize += (_, _) => LayoutContent();
 
-        // ---- basic group ----
+        // ---- Basic Group ----
         var basic = MakeSection("基本信息");
-        AddRow(basic, null, "名称", TextBoxFor("Name", drive.Name));
+        var nameTb = TextBoxFor("Name", drive.Name, "例如：我的 Cloudflare R2");
+        AddRow(basic, null, "名称", nameTb);
+
         foreach (var t in Enum.GetValues<StorageType>()) _typeBox.Items.Add(StorageTypeNames.Display(t));
-        _typeBox.SelectedIndex = (int)drive.Type;
-        Theme.StyleComboBox(_typeBox);
-        _typeBox.SelectedIndexChanged += (_, _) => { UpdateFieldVisibility(); ScheduleBucketLoad(); };
+        _typeBox.SelectedIndex = Math.Clamp((int)drive.Type, 0, _typeBox.Items.Count - 1);
+        _typeHost = new RoundedComboHost(_typeBox);
+        _typeBox.SelectedIndexChanged += (_, _) =>
+        {
+            _lastAutoSignature = "";
+            SetBucketStatus("", false);
+            UpdateFieldVisibility();
+            ScheduleBucketLoad();
+        };
         _fields["Type"] = _typeBox;
-        AddRow(basic, null, "类型", _typeBox);
+        AddRow(basic, null, "存储类型", _typeHost);
 
         for (char c = 'C'; c <= 'Z'; c++)
         {
             var letter = c.ToString();
-            bool occupied = Directory.Exists(letter + ":\\") && letter != drive.DriveLetter;
-            bool takenByOther = _usedLetters.Contains(letter) && letter != drive.DriveLetter;
-            _letterBox.Items.Add(occupied || takenByOther ? letter + "（已占用）" : letter);
-            if (letter == drive.DriveLetter) _letterBox.SelectedIndex = _letterBox.Items.Count - 1;
+            bool occupied = RcloneManager.DriveLetterExists(letter) && !string.Equals(letter, drive.DriveLetter, StringComparison.OrdinalIgnoreCase);
+            bool takenByOther = _usedLetters.Contains(letter) && !string.Equals(letter, drive.DriveLetter, StringComparison.OrdinalIgnoreCase);
+            _letterBox.Items.Add(occupied || takenByOther ? $"{letter}:（已占用）" : $"{letter}:");
+            if (string.Equals(letter, drive.DriveLetter, StringComparison.OrdinalIgnoreCase))
+                _letterBox.SelectedIndex = _letterBox.Items.Count - 1;
         }
         if (_letterBox.SelectedIndex < 0) _letterBox.SelectedIndex = 0;
-        Theme.StyleComboBox(_letterBox);
-        AddRow(basic, null, "盘符", _letterBox);
+        _letterHost = new RoundedComboHost(_letterBox);
+        AddRow(basic, null, "挂载盘符", _letterHost);
 
-        // ---- connection group ----
+        // ---- Connection Group ----
         var conn = MakeSection("连接信息");
-        foreach (var (key, label, secret, _) in FieldDefs)
+        foreach (var (key, label, placeholder, secret, _) in FieldDefs)
         {
             var value = key == "Port"
-                ? drive.Port.ToString()
+                ? (drive.Port > 0 ? drive.Port.ToString() : "0")
                 : typeof(DriveConfig).GetProperty(key)?.GetValue(drive)?.ToString() ?? "";
-            var tb = TextBoxFor(key, value);
+            var tb = TextBoxFor(key, value, placeholder);
             if (secret) tb.UseSystemPasswordChar = true;
+            if (key == "KeyFile")
+            {
+                tb.BrowseButtonText = "浏览";
+                tb.BrowseClicked += (_, _) => BrowseKeyFile(tb);
+            }
             if (key is "AccountId" or "Endpoint" or "AccessKey" or "SecretKey")
                 tb.TextChangedInner += (_, _) => ScheduleBucketLoad();
             AddRow(conn, key, label, tb);
         }
-        AddBucketRow(conn, drive.Bucket);
 
-        // ---- options group ----
-        var options = MakeSection("选项");
-        AddRow(options, null, "远程子目录（可空）", TextBoxFor("RemotePath", drive.RemotePath));
-        AddRow(options, null, "本地缓存上限", TextBoxFor("CacheMaxSize", drive.CacheMaxSize));
-        var autoMount = new IosToggle { Text = "开机自动挂载", Checked = drive.AutoMount };
-        var readOnly = new IosToggle { Text = "只读挂载（默认可读写）", Checked = drive.ReadOnly };
+        _bucketBox.Text = drive.Bucket ?? "";
+        _bucketHost = new RoundedComboHost(_bucketBox);
+        AddBucketRow(conn);
+
+        // ---- Options Group ----
+        var options = MakeSection("挂载选项");
+        AddRow(options, null, "远程子目录（可空）", TextBoxFor("RemotePath", drive.RemotePath, "例如 photos/2026"));
+        AddRow(options, null, "本地缓存上限", TextBoxFor("CacheMaxSize", drive.CacheMaxSize, "50G / 500M / off"));
+        var autoMount = new IosToggle { Text = "开机自动挂载该存储", Checked = drive.AutoMount };
+        var readOnly = new IosToggle { Text = "只读挂载（默认完整可读写）", Checked = drive.ReadOnly };
         _fields["AutoMount"] = autoMount;
         _fields["ReadOnly"] = readOnly;
         AddRow(options, null, "", autoMount);
         AddRow(options, null, "", readOnly);
 
-        // ---- buttons ----
-        _okBtn = new PillButton { Text = "保存", Primary = true };
-        _cancelBtn = new PillButton { Text = "取消", DialogResult = DialogResult.Cancel };
+        // ---- Footer Buttons ----
+        _testBtn = new PillButton { Text = "测试连接", Variant = ButtonVariant.Secondary, Glyph = GlyphKind.Plug };
+        _cancelBtn = new PillButton { Text = "取消", Variant = ButtonVariant.Secondary, DialogResult = DialogResult.Cancel };
+        _okBtn = new PillButton { Text = "保存配置", Variant = ButtonVariant.Primary, Glyph = GlyphKind.Check };
+        _testStatusLbl = new Label
+        {
+            Font = Theme.Caption,
+            ForeColor = Theme.TextSecondary,
+            BackColor = Theme.Background,
+            AutoSize = false,
+            TextAlign = ContentAlignment.MiddleLeft,
+        };
+
+        _testBtn.Click += async (_, _) => await TestConnectionAsync();
         _okBtn.Click += (_, _) => { if (Apply()) { DialogResult = DialogResult.OK; Close(); } };
-        _buttons = new Panel { Dock = DockStyle.Bottom, Height = 74, BackColor = Theme.Background };
-        _buttons.Controls.Add(_okBtn);
-        _buttons.Controls.Add(_cancelBtn);
-        _buttons.Resize += (_, _) => LayoutButtons();
-        AcceptButton = _okBtn;
-        CancelButton = _cancelBtn;
+
+        _footer = new Panel { Dock = DockStyle.Bottom, BackColor = Theme.Background };
+        _footer.Controls.Add(_testBtn);
+        _footer.Controls.Add(_testStatusLbl);
+        _footer.Controls.Add(_okBtn);
+        _footer.Controls.Add(_cancelBtn);
+        _footer.Resize += (_, _) => LayoutFooter();
 
         Controls.Add(_scroll);
-        Controls.Add(_buttons);
+        Controls.Add(_footer);
         Controls.Add(_header);
 
         _debounce.Tick += async (_, _) => { _debounce.Stop(); await LoadBucketsAsync(manual: false); };
         _loadBucketsBtn.Click += async (_, _) => await LoadBucketsAsync(manual: true);
-        FormClosed += (_, _) => _debounce.Dispose();
-        Shown += (_, _) => { LayoutButtons(); LayoutContent(); };
+
+        KeyPreview = true;
+        KeyDown += (_, e) =>
+        {
+            if (e.KeyCode == Keys.Escape) { DialogResult = DialogResult.Cancel; Close(); }
+        };
+
+        FormClosed += (_, _) =>
+        {
+            _debounce.Dispose();
+            try { _probeCts?.Cancel(); _probeCts?.Dispose(); } catch { /* ignore */ }
+        };
+
+        Opacity = 0;
+        Shown += (_, _) =>
+        {
+            LayoutHeader();
+            LayoutFooter();
+            LayoutContent();
+            Animator.Animate((this, "dlgfade"), 0f, 1f, 170, v => { if (!IsDisposed) Opacity = v; }, Animator.EaseOutCubic);
+        };
 
         UpdateFieldVisibility();
-        // Existing drive with credentials: auto-load once on open.
         ScheduleBucketLoad();
     }
 
-    // ---------- construction helpers ----------
+    // ---------- Construction Helpers ----------
     private Section MakeSection(string title)
     {
         var section = new Section
         {
-            Label = new SectionLabel(title) { AutoSize = false, Margin = new Padding(0) },
-            Card = new CardPanel { Padding = new Padding(0) },
+            Label = new SectionLabel(title),
+            Card = new CardPanel(),
         };
         _content.Controls.Add(section.Label);
         _content.Controls.Add(section.Card);
@@ -201,8 +283,11 @@ public sealed class EditDriveForm : Form
         {
             row.Label = new Label
             {
-                Text = label, Font = Theme.Body, ForeColor = Theme.TextPrimary,
-                AutoSize = false, BackColor = Theme.Card,
+                Text = label,
+                Font = Theme.Body,
+                ForeColor = Theme.TextPrimary,
+                AutoSize = false,
+                BackColor = Theme.Card,
                 TextAlign = ContentAlignment.MiddleLeft,
             };
             row.Panel.Controls.Add(row.Label);
@@ -213,20 +298,21 @@ public sealed class EditDriveForm : Form
         if (key != null) _rows[key] = row;
     }
 
-    private void AddBucketRow(Section section, string bucket)
+    private void AddBucketRow(Section section)
     {
-        Theme.StyleComboBox(_bucketBox);
-        _bucketBox.Text = bucket ?? "";
         _fields["Bucket"] = _bucketBox;
         var row = new Row { Key = "Bucket", IsBucket = true, Panel = new Panel { BackColor = Theme.Card } };
         row.Label = new Label
         {
-            Text = "桶名", Font = Theme.Body, ForeColor = Theme.TextPrimary,
-            AutoSize = false, BackColor = Theme.Card,
+            Text = "桶名 (Bucket)",
+            Font = Theme.Body,
+            ForeColor = Theme.TextPrimary,
+            AutoSize = false,
+            BackColor = Theme.Card,
             TextAlign = ContentAlignment.MiddleLeft,
         };
         row.Panel.Controls.Add(row.Label);
-        row.Panel.Controls.Add(_bucketBox);
+        row.Panel.Controls.Add(_bucketHost);
         row.Panel.Controls.Add(_loadBucketsBtn);
         row.Panel.Controls.Add(_bucketStatus);
         section.Card.Controls.Add(row.Panel);
@@ -234,87 +320,119 @@ public sealed class EditDriveForm : Form
         _rows["Bucket"] = row;
     }
 
-    private RoundedTextBox TextBoxFor(string key, string value)
+    private RoundedTextBox TextBoxFor(string key, string value, string placeholder)
     {
-        var tb = new RoundedTextBox { Text = value, BackColor = Theme.Card };
+        var tb = new RoundedTextBox { Text = value, Placeholder = placeholder, BackColor = Theme.Card };
         _fields[key] = tb;
         return tb;
     }
 
-    // ---------- explicit layout ----------
-    private void LayoutButtons()
+    private void BrowseKeyFile(RoundedTextBox tb)
     {
-        if (_buttons == null || _buttons.ClientSize.Width == 0) return;
-        int h = U(42), y = Math.Max(0, (_buttons.ClientSize.Height - h) / 2);
-        int cancelW = U(112), okW = U(132), right = _buttons.ClientSize.Width - U(20);
-        _cancelBtn.SetBounds(right - cancelW, y, cancelW, h);
-        _okBtn.SetBounds(right - cancelW - U(12) - okW, y, okW, h);
+        using var dlg = new OpenFileDialog
+        {
+            Title = "选择 SSH 私钥文件",
+            Filter = "私钥文件 (*.pem;*.ppk;id_*)|*.pem;*.ppk;id_*|所有文件 (*.*)|*.*",
+        };
+        if (dlg.ShowDialog(this) == DialogResult.OK)
+            tb.Text = dlg.FileName;
+    }
+
+    // ---------- Explicit DPI Layout ----------
+    private void LayoutHeader()
+    {
+        _header.Height = U(74);
+        _titleLbl.Location = new Point(U(22), U(12));
+        _subLbl.Location = new Point(U(23), U(46));
+    }
+
+    private void LayoutFooter()
+    {
+        if (_footer == null || _footer.ClientSize.Width == 0) return;
+        _footer.Height = U(68);
+        int h = U(38);
+        int y = (_footer.ClientSize.Height - h) / 2;
+        int pad = U(22);
+
+        int testW = _testBtn.MeasurePreferredWidth(104);
+        int okW = _okBtn.MeasurePreferredWidth(112);
+        int cancelW = _cancelBtn.MeasurePreferredWidth(84);
+
+        _testBtn.SetBounds(pad, y, testW, h);
+        _okBtn.SetBounds(_footer.ClientSize.Width - pad - okW, y, okW, h);
+        _cancelBtn.SetBounds(_okBtn.Left - U(10) - cancelW, y, cancelW, h);
+
+        int statusX = _testBtn.Right + U(12);
+        int statusW = Math.Max(0, _cancelBtn.Left - statusX - U(10));
+        _testStatusLbl.SetBounds(statusX, y, statusW, h);
     }
 
     private void LayoutContent()
     {
         if (_layingOut || _scroll == null || _sections.Count == 0) return;
-        if (_scroll.ClientSize.Width == 0 || _scroll.ClientSize.Height == 0) return;
+        if (_scroll.ClientSize.Width <= 0 || _scroll.ClientSize.Height <= 0) return;
         _layingOut = true;
         try
         {
-            _header.Height = U(72);
-            _buttons.Height = U(74);
-
-            int available = _scroll.ClientSize.Width - SystemInformation.VerticalScrollBarWidth;
-            int contentW = Math.Max(available, U(560));
-            int margin = U(20);
+            int available = _scroll.ClientSize.Width - SystemInformation.VerticalScrollBarWidth - U(2);
+            int contentW = Math.Max(available, U(500));
+            int margin = U(22);
             int cardW = contentW - margin * 2;
-            int labelW = U(152);
-            int rowH = U(56);
-            int inputH = U(40);
+            int labelW = U(142);
+            int rowH = U(52);
+            int inputH = U(36);
 
             int y = U(2);
             bool first = true;
             foreach (var section in _sections)
             {
-                y += first ? U(4) : U(18);
+                y += first ? U(4) : U(16);
                 first = false;
-                section.Label.SetBounds(margin + U(4), y, cardW - U(8), U(26));
-                y += U(26) + U(8);
+                section.Label.SetBounds(margin + U(4), y, cardW - U(8), U(22));
+                y += U(26);
 
                 int cardY = y;
-                int rowY = U(8);
+                int rowY = U(10);
                 foreach (var row in section.Rows)
                 {
                     row.Panel.Visible = row.Visible;
                     if (!row.Visible) continue;
-                    int h = row.IsBucket && _bucketStatus.Visible ? U(86) : rowH;
+                    int h = row.IsBucket && _bucketStatus.Visible ? U(80) : rowH;
                     int rowW = cardW - U(32);
                     row.Panel.SetBounds(U(16), rowY, rowW, h);
                     int ctrlX = labelW + U(8);
                     int ctrlW = Math.Max(U(120), rowW - ctrlX);
                     row.Label?.SetBounds(0, 0, labelW, rowH);
+
                     if (row.IsBucket)
                     {
-                        int btnW = U(142);
-                        _bucketBox.SetBounds(ctrlX, U(8), Math.Max(U(100), ctrlW - btnW - U(10)), inputH);
-                        _bucketBox.DropDownHeight = U(240);
-                        _loadBucketsBtn.SetBounds(ctrlX + ctrlW - btnW, U(8), btnW, inputH);
-                        _bucketStatus.SetBounds(ctrlX, U(54), ctrlW, U(24));
+                        int btnW = _loadBucketsBtn.MeasurePreferredWidth(114);
+                        int boxY = (rowH - inputH) / 2;
+                        _bucketHost.SetBounds(ctrlX, boxY, Math.Max(U(100), ctrlW - btnW - U(8)), inputH);
+                        _bucketBox.DropDownHeight = U(220);
+                        _loadBucketsBtn.SetBounds(ctrlX + ctrlW - btnW, boxY, btnW, inputH);
+                        _bucketStatus.SetBounds(ctrlX, rowH - U(2), ctrlW, U(24));
                     }
                     else if (row.Control is IosToggle)
                     {
-                        int th = U(36);
-                        row.Control.SetBounds(ctrlX, (rowH - th) / 2, Math.Min(U(400), ctrlW), th);
+                        int th = U(32);
+                        row.Control.SetBounds(ctrlX, (rowH - th) / 2, ctrlW, th);
                     }
                     else
                     {
                         row.Control.SetBounds(ctrlX, (rowH - inputH) / 2, ctrlW, inputH);
-                        if (row.Control is ComboBox combo) combo.DropDownHeight = U(240);
+                        if (row.Control is RoundedComboHost host)
+                            host.Combo.DropDownHeight = U(220);
                     }
                     rowY += h;
                 }
-                int cardH = rowY + U(8);
+
+                int cardH = rowY + U(10);
                 section.Card.SetBounds(margin, cardY, cardW, cardH);
                 y = cardY + cardH;
             }
-            int contentH = y + U(20);
+
+            int contentH = y + U(18);
             _content.SetBounds(0, 0, contentW, contentH);
             _scroll.AutoScrollMinSize = new Size(contentW, contentH);
         }
@@ -332,7 +450,7 @@ public sealed class EditDriveForm : Form
     private void UpdateFieldVisibility()
     {
         var type = (StorageType)_typeBox.SelectedIndex;
-        foreach (var (key, _, _, types) in FieldDefs)
+        foreach (var (key, _, _, _, types) in FieldDefs)
             if (_rows.TryGetValue(key, out var row)) row.Visible = types.Contains(type);
         if (_rows.TryGetValue("Bucket", out var bucketRow))
             bucketRow.Visible = StorageTypeNames.IsObjectStorage(type);
@@ -341,7 +459,95 @@ public sealed class EditDriveForm : Form
 
     private string TextOf(string key) => _fields.TryGetValue(key, out var c) ? (c.Text ?? "").Trim() : "";
 
-    // ---------- bucket auto-load ----------
+    private DriveConfig BuildCandidateFromForm()
+    {
+        var letterStr = _letterBox.SelectedItem?.ToString() ?? "R:";
+        return new DriveConfig
+        {
+            Id = _drive.Id,
+            Name = string.IsNullOrWhiteSpace(TextOf("Name")) ? "test" : TextOf("Name"),
+            Type = (StorageType)_typeBox.SelectedIndex,
+            DriveLetter = letterStr.Length > 0 ? letterStr[..1] : "R",
+            AccountId = TextOf("AccountId"),
+            Endpoint = TextOf("Endpoint"),
+            Region = TextOf("Region"),
+            Bucket = TextOf("Bucket"),
+            AccessKey = TextOf("AccessKey"),
+            SecretKey = TextOf("SecretKey"),
+            Url = TextOf("Url"),
+            Host = TextOf("Host"),
+            Port = int.TryParse(TextOf("Port"), out var port) ? port : 0,
+            Username = TextOf("Username"),
+            Password = TextOf("Password"),
+            KeyFile = TextOf("KeyFile"),
+            RemotePath = TextOf("RemotePath"),
+            CacheMaxSize = TextOf("CacheMaxSize"),
+            AutoMount = (_fields["AutoMount"] as IosToggle)?.Checked ?? false,
+            ReadOnly = (_fields["ReadOnly"] as IosToggle)?.Checked ?? false,
+        };
+    }
+
+    // ---------- Connection Test (all 5 backends) ----------
+    private async Task TestConnectionAsync()
+    {
+        if (_testingConn) return;
+        var candidate = BuildCandidateFromForm();
+        var type = candidate.Type;
+
+        if (StorageTypeNames.IsObjectStorage(type) &&
+            (string.IsNullOrWhiteSpace(candidate.AccessKey) || string.IsNullOrWhiteSpace(candidate.SecretKey)))
+        {
+            SetTestStatus("请先填写 Access Key 和 Secret Key", isError: true);
+            return;
+        }
+        if (type == StorageType.CloudflareR2 && string.IsNullOrWhiteSpace(candidate.AccountId) && string.IsNullOrWhiteSpace(candidate.Endpoint))
+        {
+            SetTestStatus("请先填写账号 ID 或 Endpoint", isError: true);
+            return;
+        }
+        if (type == StorageType.WebDav && string.IsNullOrWhiteSpace(candidate.Url))
+        {
+            SetTestStatus("请先填写 WebDAV URL", isError: true);
+            return;
+        }
+        if (type is StorageType.Sftp or StorageType.Ftp && string.IsNullOrWhiteSpace(candidate.Host))
+        {
+            SetTestStatus("请先填写服务器主机地址", isError: true);
+            return;
+        }
+
+        _testingConn = true;
+        _testBtn.Enabled = false;
+        _testBtn.Text = "测试中…";
+        SetTestStatus("正在连接服务器…", isError: false);
+
+        try
+        {
+            _probeCts?.Cancel();
+            _probeCts?.Dispose();
+            _probeCts = new CancellationTokenSource();
+            var (ok, msg, _) = await _manager.ProbeAsync(candidate, listBucketsOnly: false, _probeCts.Token);
+            if (!IsDisposed)
+                SetTestStatus(ok ? "✓ " + msg : "✕ " + msg, isError: !ok);
+        }
+        finally
+        {
+            _testingConn = false;
+            if (!IsDisposed)
+            {
+                _testBtn.Enabled = true;
+                _testBtn.Text = "测试连接";
+            }
+        }
+    }
+
+    private void SetTestStatus(string text, bool isError)
+    {
+        _testStatusLbl.Text = text ?? "";
+        _testStatusLbl.ForeColor = isError ? Theme.Red : (text?.StartsWith("✓") == true ? Theme.Green : Theme.TextSecondary);
+    }
+
+    // ---------- Bucket Auto-Load ----------
     private bool BucketCredsReady(out string signature)
     {
         var type = (StorageType)_typeBox.SelectedIndex;
@@ -375,61 +581,38 @@ public sealed class EditDriveForm : Form
         {
             if (manual)
                 SetBucketStatus(type == StorageType.CloudflareR2
-                    ? "先填账号 ID（或 endpoint）、Access Key 和 Secret Key"
+                    ? "先填账号 ID（或 Endpoint）、Access Key 和 Secret Key"
                     : "先填 Access Key 和 Secret Key", isError: true);
             return;
         }
         if (!manual && signature == _lastAutoSignature) return;
         _lastAutoSignature = signature;
 
-        var rclone = RcloneManager.FindRclone();
-        if (rclone == null)
-        {
-            SetBucketStatus("找不到 rclone.exe，请先把 rclone.exe 放到程序同目录", isError: true);
-            return;
-        }
-
         _loadingBuckets = true;
         _loadBucketsBtn.Enabled = false;
         _loadBucketsBtn.Text = "加载中…";
         SetBucketStatus("正在加载桶列表…", isError: false);
 
-        var probe = new DriveConfig
-        {
-            Id = "probe", // RemoteName -> sundrive_probe
-            Name = "probe",
-            Type = type,
-            AccountId = TextOf("AccountId"),
-            Endpoint = TextOf("Endpoint"),
-            Region = TextOf("Region"),
-            AccessKey = TextOf("AccessKey"),
-            SecretKey = TextOf("SecretKey"),
-        };
-        string tmpConf = Path.Combine(Path.GetTempPath(),
-            "sundrive-probe-" + Guid.NewGuid().ToString("N") + ".conf");
         try
         {
-            File.WriteAllText(tmpConf, Core.BuildRcloneConf(new[] { probe }));
-            var (exitCode, stdout, stderr) = await RunRcloneAsync(rclone,
-                new[] { "lsd", "sundrive_probe:", "--config", tmpConf,
-                        "--contimeout", "10s", "--timeout", "20s" },
-                timeoutMs: 20000);
+            var probe = BuildCandidateFromForm();
+            var (ok, msg, buckets) = await _manager.ProbeAsync(probe, listBucketsOnly: true);
             if (IsDisposed) return;
-            if (exitCode != 0)
+            if (!ok)
             {
-                SetBucketStatus("加载失败：" + ShortenError(stderr, stdout, exitCode), isError: true);
+                SetBucketStatus("加载失败：" + msg, isError: true);
                 return;
             }
-            var buckets = Core.ParseBucketList(stdout);
             var current = _bucketBox.Text.Trim();
             _bucketBox.BeginUpdate();
             _bucketBox.Items.Clear();
             foreach (var b in buckets) _bucketBox.Items.Add(b);
             _bucketBox.EndUpdate();
+
             if (buckets.Count == 0)
             {
                 _bucketBox.Text = current;
-                SetBucketStatus("该账号下没有桶，可手输桶名", isError: false);
+                SetBucketStatus("该账号下没有桶，可手动输入桶名", isError: false);
             }
             else if (current.Length > 0 && buckets.Contains(current))
             {
@@ -444,88 +627,52 @@ public sealed class EditDriveForm : Form
             else
             {
                 _bucketBox.Text = current;
-                SetBucketStatus($"已加载 {buckets.Count} 个桶（当前填写的不在列表中，已保留）", isError: false);
+                SetBucketStatus($"已加载 {buckets.Count} 个桶（保留当前填写）", isError: false);
             }
-        }
-        catch (Exception ex)
-        {
-            if (!IsDisposed)
-                SetBucketStatus("加载失败：" + Truncate(ex.Message, 140), isError: true);
         }
         finally
         {
-            try { File.Delete(tmpConf); } catch { /* temp file */ }
             _loadingBuckets = false;
             if (!IsDisposed)
             {
                 _loadBucketsBtn.Enabled = true;
-                _loadBucketsBtn.Text = "加载桶列表";
+                _loadBucketsBtn.Text = "刷新桶列表";
             }
         }
     }
 
-    private static async Task<(int ExitCode, string Stdout, string Stderr)> RunRcloneAsync(
-        string rclone, string[] args, int timeoutMs)
-    {
-        var psi = new ProcessStartInfo
-        {
-            FileName = rclone,
-            UseShellExecute = false,
-            CreateNoWindow = true,
-            RedirectStandardOutput = true,
-            RedirectStandardError = true,
-        };
-        foreach (var a in args) psi.ArgumentList.Add(a);
-        using var proc = new Process { StartInfo = psi };
-        proc.Start();
-        var stdoutTask = proc.StandardOutput.ReadToEndAsync();
-        var stderrTask = proc.StandardError.ReadToEndAsync();
-        using var cts = new System.Threading.CancellationTokenSource(timeoutMs);
-        try
-        {
-            await proc.WaitForExitAsync(cts.Token);
-        }
-        catch (OperationCanceledException)
-        {
-            try { proc.Kill(entireProcessTree: true); } catch { /* already gone */ }
-            throw new TimeoutException("连接超时（20 秒），请检查网络/代理或 endpoint");
-        }
-        return (proc.ExitCode, await stdoutTask, await stderrTask);
-    }
-
-    private static string ShortenError(string stderr, string stdout, int exitCode)
-    {
-        var text = (stderr ?? "") + "\n" + (stdout ?? "");
-        string hint =
-            text.Contains("SignatureDoesNotMatch") || text.Contains("InvalidAccessKeyId") ||
-            text.Contains("403") ? "密钥错误或无权限（403）" :
-            text.Contains("NoSuchBucket") ? "桶不存在" :
-            text.Contains("dial") || text.Contains("timeout") || text.Contains("connection") ?
-                "网络连接失败，请检查网络/代理" : "";
-        var line = text.Split('\n').Select(l => l.Trim())
-            .FirstOrDefault(l => l.Length > 0 && !l.StartsWith("20")) ?? "";
-        var detail = Truncate(line, 120);
-        if (hint.Length > 0 && detail.Length > 0) return hint + "：" + detail;
-        if (hint.Length > 0) return hint;
-        return detail.Length > 0 ? detail : $"rclone 退出代码 {exitCode}";
-    }
-
-    private static string Truncate(string s, int max) =>
-        s == null ? "" : s.Length <= max ? s : s[..max] + "…";
-
-    // ---------- apply ----------
+    // ---------- Apply & Validate ----------
     private bool Apply()
     {
         var letter = _letterBox.SelectedItem?.ToString() ?? "";
+        if (string.IsNullOrEmpty(letter))
+        {
+            MessageBox.Show(this, "请选择一个盘符。", "请检查填写内容", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+            return false;
+        }
         if (letter.Contains("已占用"))
         {
             MessageBox.Show(this, $"盘符 {letter[..1]}: 已被占用，请换一个盘符。",
                 "请检查填写内容", MessageBoxButtons.OK, MessageBoxIcon.Warning);
             return false;
         }
+
+        var type = (StorageType)_typeBox.SelectedIndex;
+        int port = 0;
+        if (type is StorageType.Sftp or StorageType.Ftp)
+        {
+            var portText = TextOf("Port");
+            if (!string.IsNullOrEmpty(portText) && !int.TryParse(portText, out port))
+            {
+                MessageBox.Show(this, "端口必须是 0-65535 之间的整数（0 表示默认端口）。",
+                    "请检查填写内容", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+                return false;
+            }
+        }
+
         _drive.Name = TextOf("Name");
-        _drive.Type = (StorageType)_typeBox.SelectedIndex;
-        _drive.DriveLetter = letter[..1];
+        _drive.Type = type;
+        _drive.DriveLetter = letter[..1].ToUpperInvariant();
         _drive.AccountId = TextOf("AccountId");
         _drive.Endpoint = TextOf("Endpoint");
         _drive.Region = TextOf("Region");
@@ -534,19 +681,20 @@ public sealed class EditDriveForm : Form
         _drive.SecretKey = TextOf("SecretKey");
         _drive.Url = TextOf("Url");
         _drive.Host = TextOf("Host");
-        _drive.Port = int.TryParse(TextOf("Port"), out var port) ? port : 0;
+        _drive.Port = port;
         _drive.Username = TextOf("Username");
         _drive.Password = TextOf("Password");
         _drive.KeyFile = TextOf("KeyFile");
         _drive.RemotePath = TextOf("RemotePath");
-        _drive.CacheMaxSize = TextOf("CacheMaxSize");
-        _drive.AutoMount = (_fields["AutoMount"] as IosToggle).Checked;
-        _drive.ReadOnly = (_fields["ReadOnly"] as IosToggle).Checked;
+        _drive.CacheMaxSize = string.IsNullOrWhiteSpace(TextOf("CacheMaxSize")) ? "50G" : TextOf("CacheMaxSize");
+        _drive.AutoMount = (_fields["AutoMount"] as IosToggle)?.Checked ?? false;
+        _drive.ReadOnly = (_fields["ReadOnly"] as IosToggle)?.Checked ?? false;
 
         var errors = _drive.Validate().ToList();
         if (_usedLetters.Contains(_drive.DriveLetter) &&
             !string.Equals(_drive.DriveLetter, _originalLetter, StringComparison.OrdinalIgnoreCase))
             errors.Add($"盘符 {_drive.DriveLetter}: 已被其他存储使用");
+
         if (errors.Count > 0)
         {
             MessageBox.Show(this, string.Join("\n", errors), "请检查填写内容",

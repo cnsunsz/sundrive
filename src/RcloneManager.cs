@@ -5,38 +5,52 @@ using System.IO;
 using System.Linq;
 using System.Net;
 using System.Net.Http;
+using System.Net.Http.Headers;
 using System.Net.Sockets;
 using System.Security.Cryptography;
 using System.Text;
+using System.Text.Json;
+using System.Threading;
 using System.Threading.Tasks;
 using Microsoft.Win32;
 
 namespace SunDrive;
 
-public enum MountState { Unmounted, Mounting, Mounted, Error }
+public enum MountState { Unmounted, Mounting, Mounted, Unmounting, Error }
+
+public readonly record struct DriveStats(double SpeedBytesPerSec, long TotalBytes, int ActiveTransfers, DateTime UpdatedUtc);
 
 /// <summary>Owns the rclone mount processes, one per drive.
 ///
-/// Mounting is only reported as Mounted once the drive letter actually
-/// appears; if it does not appear within the timeout the process is
-/// cleaned up and the state becomes Error (rclone can hang retrying bad
-/// credentials, which used to leave the UI in "挂载中" forever).
-///
-/// Unmount asks rclone's local RC API (127.0.0.1, random port + password)
-/// to unmount gracefully so the VFS write cache flushes, and only kills
-/// the process if that fails. All waiting is async: the UI never freezes.</summary>
+/// Thread-safe state tracking:
+/// - Mounting transitions to Mounted once the drive letter appears; times out
+///   and cleans up cleanly if rclone hangs.
+/// - Process startup race is eliminated by verifying HasExited and identity under _gate.
+/// - Unmount uses rclone's local RC API (/mount/unmount + /core/quit fallback) to
+///   flush VFS cache gracefully before resorting to process termination.
+/// - UTF-8 encoding is forced on rclone stdout/stderr to prevent CJK mojibake.</summary>
 public sealed class RcloneManager
 {
     private static readonly TimeSpan MountTimeout = TimeSpan.FromSeconds(45);
+    private static readonly HttpClient SharedHttp = new(new SocketsHttpHandler
+    {
+        PooledConnectionLifetime = TimeSpan.FromMinutes(2),
+    })
+    {
+        Timeout = Timeout.InfiniteTimeSpan,
+    };
 
     private readonly Dictionary<string, Process> _processes = new();
     private readonly Dictionary<string, MountState> _states = new();
     private readonly Dictionary<string, DateTime> _mountStarted = new();
     private readonly Dictionary<string, (int Port, string Pass)> _rc = new();
+    private readonly Dictionary<string, DriveStats> _stats = new();
     private readonly object _gate = new();
+    private int _statsPolling;
 
     public event Action<string> Log;
     public event Action StateChanged;
+    public event Action StatsUpdated;
 
     public string AppDataDir { get; } = Path.Combine(
         Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData), "SunDrive");
@@ -45,10 +59,48 @@ public sealed class RcloneManager
 
     public MountState StateOf(DriveConfig d)
     {
+        if (d == null) return MountState.Unmounted;
         lock (_gate) return _states.TryGetValue(d.Id, out var s) ? s : MountState.Unmounted;
     }
 
-    public bool AnyMounted { get { lock (_gate) return _processes.Count > 0; } }
+    public DriveStats? StatsOf(DriveConfig d)
+    {
+        if (d == null) return null;
+        lock (_gate) return _stats.TryGetValue(d.Id, out var s) ? s : null;
+    }
+
+    public bool AnyMounted
+    {
+        get
+        {
+            lock (_gate)
+            {
+                return _processes.Count > 0;
+            }
+        }
+    }
+
+    public int MountedCount
+    {
+        get
+        {
+            lock (_gate)
+            {
+                return _states.Values.Count(s => s == MountState.Mounted);
+            }
+        }
+    }
+
+    public bool AnyTransitioning
+    {
+        get
+        {
+            lock (_gate)
+            {
+                return _states.Values.Any(s => s is MountState.Mounting or MountState.Unmounting);
+            }
+        }
+    }
 
     /// <summary>Find rclone.exe: next to SunDrive.exe first, then PATH.</summary>
     public static string FindRclone()
@@ -58,8 +110,12 @@ public sealed class RcloneManager
         foreach (var dir in (Environment.GetEnvironmentVariable("PATH") ?? "").Split(';'))
         {
             if (string.IsNullOrWhiteSpace(dir)) continue;
-            var candidate = Path.Combine(dir.Trim().Trim('"'), "rclone.exe");
-            if (File.Exists(candidate)) return candidate;
+            try
+            {
+                var candidate = Path.Combine(dir.Trim().Trim('"'), "rclone.exe");
+                if (File.Exists(candidate)) return candidate;
+            }
+            catch { /* malformed PATH entry */ }
         }
         return null;
     }
@@ -68,7 +124,7 @@ public sealed class RcloneManager
     {
         var pf = Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles);
         var pf86 = Environment.GetFolderPath(Environment.SpecialFolder.ProgramFilesX86);
-        if (Directory.Exists(Path.Combine(pf, "WinFsp"))) return true;
+        if (!string.IsNullOrEmpty(pf) && Directory.Exists(Path.Combine(pf, "WinFsp"))) return true;
         if (!string.IsNullOrEmpty(pf86) && Directory.Exists(Path.Combine(pf86, "WinFsp"))) return true;
         using var key = Registry.LocalMachine.OpenSubKey(@"SOFTWARE\WinFsp");
         if (key != null) return true;
@@ -80,6 +136,7 @@ public sealed class RcloneManager
     /// enumeration (fast, never blocks on a hung network drive).</summary>
     public static bool DriveLetterExists(string letter)
     {
+        if (string.IsNullOrWhiteSpace(letter)) return false;
         try
         {
             return DriveInfo.GetDrives().Any(d =>
@@ -91,10 +148,8 @@ public sealed class RcloneManager
     public void WriteRcloneConf(AppConfig config)
     {
         Directory.CreateDirectory(AppDataDir);
-        // Write-then-replace so a crash mid-write cannot corrupt the conf
-        // that running mounts / the next start rely on.
         var tmp = RcloneConfPath + ".tmp";
-        File.WriteAllText(tmp, Core.BuildRcloneConf(config.Drives));
+        File.WriteAllText(tmp, Core.BuildRcloneConf(config.Drives), new UTF8Encoding(false));
         File.Move(tmp, RcloneConfPath, overwrite: true);
     }
 
@@ -103,7 +158,12 @@ public sealed class RcloneManager
         error = null;
         lock (_gate)
         {
-            if (_processes.ContainsKey(drive.Id)) return true; // already mounting/mounted
+            if (_processes.ContainsKey(drive.Id)) return true;
+            if (_states.TryGetValue(drive.Id, out var st) && st == MountState.Unmounting)
+            {
+                error = "正在卸载中，请稍候再挂载";
+                return false;
+            }
         }
 
         var rclone = FindRclone();
@@ -113,7 +173,7 @@ public sealed class RcloneManager
         // Another configured drive already using this letter?
         var clash = config.Drives.FirstOrDefault(d => d.Id != drive.Id &&
             string.Equals(d.DriveLetter, drive.DriveLetter, StringComparison.OrdinalIgnoreCase) &&
-            StateOf(d) is MountState.Mounted or MountState.Mounting);
+            StateOf(d) is MountState.Mounted or MountState.Mounting or MountState.Unmounting);
         if (clash != null)
         {
             error = $"盘符 {drive.DriveLetter}: 正被存储「{clash.Name}」使用";
@@ -125,7 +185,16 @@ public sealed class RcloneManager
             return false;
         }
 
-        WriteRcloneConf(config);
+        try
+        {
+            WriteRcloneConf(config);
+        }
+        catch (Exception ex)
+        {
+            error = "写入 rclone.conf 失败：" + ex.Message;
+            return false;
+        }
+
         int rcPort = FreeLoopbackPort();
         string rcPass = Convert.ToHexString(RandomNumberGenerator.GetBytes(16));
         var args = Core.BuildMountArgs(drive, RcloneConfPath, rcPort, rcPass);
@@ -136,25 +205,33 @@ public sealed class RcloneManager
             CreateNoWindow = true,
             RedirectStandardOutput = true,
             RedirectStandardError = true,
+            StandardOutputEncoding = Encoding.UTF8,
+            StandardErrorEncoding = Encoding.UTF8,
         };
         foreach (var a in args) psi.ArgumentList.Add(a);
 
         var proc = new Process { StartInfo = psi, EnableRaisingEvents = true };
-        proc.OutputDataReceived += (_, e) => { if (e.Data != null) Log?.Invoke($"[{drive.Name}] {e.Data}"); };
-        proc.ErrorDataReceived += (_, e) => { if (e.Data != null) Log?.Invoke($"[{drive.Name}] {e.Data}"); };
+        proc.OutputDataReceived += (_, e) => { if (!string.IsNullOrEmpty(e.Data)) Log?.Invoke($"[{drive.Name}] {e.Data}"); };
+        proc.ErrorDataReceived += (_, e) => { if (!string.IsNullOrEmpty(e.Data)) Log?.Invoke($"[{drive.Name}] {e.Data}"); };
         proc.Exited += (_, _) =>
         {
-            bool tracked;
+            bool tracked = false;
             lock (_gate)
             {
-                tracked = _processes.Remove(drive.Id);
-                _rc.Remove(drive.Id);
-                _mountStarted.Remove(drive.Id);
-                if (tracked) _states[drive.Id] = MountState.Error;
+                if (_processes.TryGetValue(drive.Id, out var current) && ReferenceEquals(current, proc))
+                {
+                    _processes.Remove(drive.Id);
+                    _rc.Remove(drive.Id);
+                    _mountStarted.Remove(drive.Id);
+                    _stats.Remove(drive.Id);
+                    _states[drive.Id] = MountState.Error;
+                    tracked = true;
+                }
             }
             if (tracked)
             {
-                Log?.Invoke($"[{drive.Name}] rclone 进程已退出（代码 {SafeExitCode(proc)}），挂载失败或已断开。上面日志里有具体原因。");
+                Log?.Invoke($"[{drive.Name}] rclone 进程已退出（代码 {SafeExitCode(proc)}），挂载失败或已断开。请查看上方日志。");
+                try { proc.Dispose(); } catch { /* ignore */ }
                 StateChanged?.Invoke();
             }
         };
@@ -172,52 +249,160 @@ public sealed class RcloneManager
             return false;
         }
 
+        // Register under lock and guard against instant-exit race.
+        bool exitedImmediately = false;
         lock (_gate)
         {
-            _processes[drive.Id] = proc;
-            _rc[drive.Id] = (rcPort, rcPass);
-            _mountStarted[drive.Id] = DateTime.UtcNow;
-            _states[drive.Id] = MountState.Mounting;
+            if (proc.HasExited)
+            {
+                exitedImmediately = true;
+                _states[drive.Id] = MountState.Error;
+            }
+            else
+            {
+                _processes[drive.Id] = proc;
+                _rc[drive.Id] = (rcPort, rcPass);
+                _mountStarted[drive.Id] = DateTime.UtcNow;
+                _states[drive.Id] = MountState.Mounting;
+            }
         }
+
+        if (exitedImmediately)
+        {
+            Log?.Invoke($"[{drive.Name}] rclone 启动后立即退出（代码 {SafeExitCode(proc)}），请检查上方日志。");
+            try { proc.Dispose(); } catch { /* ignore */ }
+            StateChanged?.Invoke();
+            return true;
+        }
+
         Log?.Invoke($"[{drive.Name}] 正在挂载到 {drive.DriveLetter}: ...");
         StateChanged?.Invoke();
         return true;
     }
 
     /// <summary>Called periodically by the UI.
-    /// Mounting -> Mounted once the letter appears; Mounting past the
-    /// timeout -> kill + Error; Mounted but letter gone -> Error
-    /// (never show a fake green dot).</summary>
+    /// Mounting -> Mounted once the letter appears; Mounting past timeout ->
+    /// stop + Error; Mounted but letter gone -> Error.</summary>
     public void RefreshStates(IEnumerable<DriveConfig> drives)
     {
         bool changed = false;
+        var timedOut = new List<DriveConfig>();
+        var activeRc = new List<(string Id, int Port, string Pass)>();
+
         foreach (var d in drives)
         {
-            var state = StateOf(d);
+            MountState state;
+            DateTime started = default;
+            bool hasStarted = false;
+
+            lock (_gate)
+            {
+                state = _states.TryGetValue(d.Id, out var s) ? s : MountState.Unmounted;
+                hasStarted = _mountStarted.TryGetValue(d.Id, out started);
+                if (state == MountState.Mounted && _rc.TryGetValue(d.Id, out var rc))
+                    activeRc.Add((d.Id, rc.Port, rc.Pass));
+            }
+
             if (state == MountState.Mounting)
             {
                 if (DriveLetterExists(d.DriveLetter))
                 {
-                    lock (_gate) { _states[d.Id] = MountState.Mounted; _mountStarted.Remove(d.Id); }
-                    Log?.Invoke($"[{d.Name}] 已挂载到 {d.DriveLetter}:");
-                    changed = true;
+                    lock (_gate)
+                    {
+                        if (_states.TryGetValue(d.Id, out var cur) && cur == MountState.Mounting)
+                        {
+                            _states[d.Id] = MountState.Mounted;
+                            _mountStarted.Remove(d.Id);
+                            changed = true;
+                        }
+                    }
+                    if (changed) Log?.Invoke($"[{d.Name}] 已挂载到 {d.DriveLetter}:");
                 }
-                else if (_mountStarted.TryGetValue(d.Id, out var started) &&
-                         DateTime.UtcNow - started > MountTimeout)
+                else if (hasStarted && DateTime.UtcNow - started > MountTimeout)
                 {
-                    Log?.Invoke($"[{d.Name}] 挂载超时（{MountTimeout.TotalSeconds:0} 秒盘符未出现），已停止 rclone。请看上面日志检查账号/网络。");
-                    _ = UnmountAsync(d, markError: true);
-                    changed = true;
+                    bool shouldStop = false;
+                    lock (_gate)
+                    {
+                        if (_states.TryGetValue(d.Id, out var cur) && cur == MountState.Mounting)
+                        {
+                            _states[d.Id] = MountState.Unmounting;
+                            _mountStarted.Remove(d.Id);
+                            shouldStop = true;
+                        }
+                    }
+                    if (shouldStop)
+                    {
+                        Log?.Invoke($"[{d.Name}] 挂载超时（{MountTimeout.TotalSeconds:0} 秒盘符未出现），正在停止 rclone。请检查账号与网络。");
+                        timedOut.Add(d);
+                        changed = true;
+                    }
                 }
             }
             else if (state == MountState.Mounted && !DriveLetterExists(d.DriveLetter))
             {
-                lock (_gate) _states[d.Id] = MountState.Error;
-                Log?.Invoke($"[{d.Name}] 盘符 {d.DriveLetter}: 已消失，挂载可能已断开");
-                changed = true;
+                lock (_gate)
+                {
+                    if (_states.TryGetValue(d.Id, out var cur) && cur == MountState.Mounted)
+                    {
+                        _states[d.Id] = MountState.Error;
+                        _stats.Remove(d.Id);
+                        changed = true;
+                    }
+                }
+                if (changed) Log?.Invoke($"[{d.Name}] 盘符 {d.DriveLetter}: 已消失，挂载可能已断开");
             }
         }
+
+        foreach (var d in timedOut)
+            _ = UnmountAsync(d, markError: true);
+
+        if (activeRc.Count > 0)
+            _ = PollStatsAsync(activeRc);
+
         if (changed) StateChanged?.Invoke();
+    }
+
+    private async Task PollStatsAsync(List<(string Id, int Port, string Pass)> targets)
+    {
+        if (Interlocked.Exchange(ref _statsPolling, 1) == 1) return;
+        try
+        {
+            bool any = false;
+            foreach (var (id, port, pass) in targets)
+            {
+                try
+                {
+                    using var cts = new CancellationTokenSource(1200);
+                    using var req = new HttpRequestMessage(HttpMethod.Post, $"http://127.0.0.1:{port}/core/stats");
+                    var auth = Convert.ToBase64String(Encoding.UTF8.GetBytes("sundrive:" + pass));
+                    req.Headers.Authorization = new AuthenticationHeaderValue("Basic", auth);
+                    req.Content = new StringContent("{}", Encoding.UTF8, "application/json");
+                    using var resp = await SharedHttp.SendAsync(req, cts.Token);
+                    if (!resp.IsSuccessStatusCode) continue;
+                    var json = await resp.Content.ReadAsStringAsync(cts.Token);
+                    using var doc = JsonDocument.Parse(json);
+                    var root = doc.RootElement;
+                    double speed = root.TryGetProperty("speed", out var sp) && sp.TryGetDouble(out var sv) ? sv : 0;
+                    long bytes = root.TryGetProperty("bytes", out var bt) && bt.TryGetInt64(out var bv) ? bv : 0;
+                    int transfers = root.TryGetProperty("transferring", out var tr) && tr.ValueKind == JsonValueKind.Array
+                        ? tr.GetArrayLength() : 0;
+                    lock (_gate)
+                    {
+                        if (_states.TryGetValue(id, out var st) && st == MountState.Mounted)
+                        {
+                            _stats[id] = new DriveStats(speed, bytes, transfers, DateTime.UtcNow);
+                            any = true;
+                        }
+                    }
+                }
+                catch { /* transient RC read error; ignore */ }
+            }
+            if (any) StatsUpdated?.Invoke();
+        }
+        finally
+        {
+            Interlocked.Exchange(ref _statsPolling, 0);
+        }
     }
 
     public async Task UnmountAsync(DriveConfig drive, bool markError = false)
@@ -229,6 +414,7 @@ public sealed class RcloneManager
             if (!_processes.TryGetValue(drive.Id, out proc))
             {
                 _states[drive.Id] = markError ? MountState.Error : MountState.Unmounted;
+                _stats.Remove(drive.Id);
                 StateChanged?.Invoke();
                 return;
             }
@@ -236,14 +422,28 @@ public sealed class RcloneManager
             _rc.TryGetValue(drive.Id, out rc);
             _rc.Remove(drive.Id);
             _mountStarted.Remove(drive.Id);
+            _stats.Remove(drive.Id);
+            _states[drive.Id] = MountState.Unmounting;
         }
+        StateChanged?.Invoke();
 
         try
         {
             if (!proc.HasExited)
             {
-                bool graceful = rc.Port > 0 && await TryRcUnmountAsync(drive, rc.Port, rc.Pass);
-                if (!graceful || !await WaitExitAsync(proc, 10000))
+                bool graceful = false;
+                if (rc.Port > 0)
+                {
+                    graceful = await TryRcPostAsync(drive, rc.Port, rc.Pass, "/mount/unmount",
+                        $"{{\"mountPoint\":\"{drive.DriveLetter}:\"}}");
+                    if (graceful && !await WaitExitAsync(proc, 4000) && !proc.HasExited)
+                    {
+                        // Some rclone versions keep RC alive briefly; ask RC to quit cleanly.
+                        await TryRcPostAsync(drive, rc.Port, rc.Pass, "/core/quit", "{}");
+                    }
+                }
+
+                if (!graceful || !await WaitExitAsync(proc, 6000))
                 {
                     if (!proc.HasExited)
                     {
@@ -261,42 +461,151 @@ public sealed class RcloneManager
         {
             Log?.Invoke($"[{drive.Name}] 卸载时出错：{ex.Message}");
         }
-        finally { proc.Dispose(); }
+        finally
+        {
+            try { proc.Dispose(); } catch { /* ignore */ }
+        }
 
-        lock (_gate) _states[drive.Id] = markError ? MountState.Error : MountState.Unmounted;
+        lock (_gate)
+        {
+            // Only overwrite if user hasn't started a new mount in the meantime
+            if (!_processes.ContainsKey(drive.Id))
+                _states[drive.Id] = markError ? MountState.Error : MountState.Unmounted;
+        }
         if (!markError) Log?.Invoke($"[{drive.Name}] 已卸载");
         StateChanged?.Invoke();
     }
 
-    /// <summary>Ask rclone (local RC API) to unmount, which flushes the
-    /// VFS write cache before exiting. True if the request was accepted.</summary>
-    private async Task<bool> TryRcUnmountAsync(DriveConfig drive, int port, string pass)
+    private async Task<bool> TryRcPostAsync(DriveConfig drive, int port, string pass, string endpoint, string jsonBody)
     {
         try
         {
-            using var http = new HttpClient { Timeout = TimeSpan.FromSeconds(8) };
+            using var cts = new CancellationTokenSource(5000);
+            using var req = new HttpRequestMessage(HttpMethod.Post, $"http://127.0.0.1:{port}{endpoint}");
             var auth = Convert.ToBase64String(Encoding.UTF8.GetBytes("sundrive:" + pass));
-            http.DefaultRequestHeaders.Authorization =
-                new System.Net.Http.Headers.AuthenticationHeaderValue("Basic", auth);
-            var body = new StringContent(
-                $"{{\"mountPoint\":\"{drive.DriveLetter}:\"}}", Encoding.UTF8, "application/json");
-            using var resp = await http.PostAsync($"http://127.0.0.1:{port}/mount/unmount", body);
-            if (resp.IsSuccessStatusCode) return true;
-            Log?.Invoke($"[{drive.Name}] 优雅卸载请求被拒绝（{(int)resp.StatusCode}），将直接停止 rclone");
-            return false;
+            req.Headers.Authorization = new AuthenticationHeaderValue("Basic", auth);
+            req.Content = new StringContent(jsonBody, Encoding.UTF8, "application/json");
+            using var resp = await SharedHttp.SendAsync(req, cts.Token);
+            return resp.IsSuccessStatusCode;
         }
-        catch (Exception ex)
+        catch
         {
-            Log?.Invoke($"[{drive.Name}] 优雅卸载失败（{ex.Message}），将直接停止 rclone");
             return false;
         }
     }
+
+    /// <summary>Probe a storage configuration via `rclone lsd` (UTF-8, clean temp file in AppData).
+    /// Works for both bucket listing (R2/S3) and connection testing (all storage types).</summary>
+    public async Task<(bool Ok, string Message, List<string> Buckets)> ProbeAsync(
+        DriveConfig drive, bool listBucketsOnly = false, CancellationToken ct = default)
+    {
+        var rclone = FindRclone();
+        if (rclone == null)
+            return (false, "找不到 rclone.exe，请先把 rclone.exe 放到程序同目录", new List<string>());
+
+        var probe = drive.Clone();
+        probe.Id = "probe";
+        if (string.IsNullOrWhiteSpace(probe.Name)) probe.Name = "probe";
+
+        Directory.CreateDirectory(AppDataDir);
+        string tmpConf = Path.Combine(AppDataDir, $".probe-{Guid.NewGuid():N}.conf");
+        try
+        {
+            File.WriteAllText(tmpConf, Core.BuildRcloneConf(new[] { probe }), new UTF8Encoding(false));
+            string target = listBucketsOnly || (StorageTypeNames.IsObjectStorage(probe.Type) && string.IsNullOrWhiteSpace(probe.Bucket))
+                ? $"{probe.RemoteName}:"
+                : Core.RemoteTarget(probe);
+
+            var (exitCode, stdout, stderr) = await RunRcloneOnceAsync(rclone,
+                new[] { "lsd", target, "--config", tmpConf, "--contimeout", "10s", "--timeout", "18s", "--retries", "1" },
+                timeoutMs: 20000, ct);
+
+            if (exitCode != 0)
+                return (false, ShortenRcloneError(stderr, stdout, exitCode), new List<string>());
+
+            var buckets = Core.ParseBucketList(stdout);
+            return (true, $"连接成功（发现 {buckets.Count} 个目录/桶）", buckets);
+        }
+        catch (TimeoutException ex)
+        {
+            return (false, ex.Message, new List<string>());
+        }
+        catch (OperationCanceledException)
+        {
+            return (false, "已取消", new List<string>());
+        }
+        catch (Exception ex)
+        {
+            return (false, Truncate(ex.Message, 140), new List<string>());
+        }
+        finally
+        {
+            try { if (File.Exists(tmpConf)) File.Delete(tmpConf); } catch { /* ignore */ }
+        }
+    }
+
+    public static async Task<(int ExitCode, string Stdout, string Stderr)> RunRcloneOnceAsync(
+        string rclone, string[] args, int timeoutMs, CancellationToken ct = default)
+    {
+        var psi = new ProcessStartInfo
+        {
+            FileName = rclone,
+            UseShellExecute = false,
+            CreateNoWindow = true,
+            RedirectStandardOutput = true,
+            RedirectStandardError = true,
+            StandardOutputEncoding = Encoding.UTF8,
+            StandardErrorEncoding = Encoding.UTF8,
+        };
+        foreach (var a in args) psi.ArgumentList.Add(a);
+        using var proc = new Process { StartInfo = psi };
+        proc.Start();
+        var stdoutTask = proc.StandardOutput.ReadToEndAsync();
+        var stderrTask = proc.StandardError.ReadToEndAsync();
+        using var linked = CancellationTokenSource.CreateLinkedTokenSource(ct);
+        linked.CancelAfter(timeoutMs);
+        try
+        {
+            await proc.WaitForExitAsync(linked.Token);
+        }
+        catch (OperationCanceledException)
+        {
+            try { proc.Kill(entireProcessTree: true); } catch { /* already gone */ }
+            if (ct.IsCancellationRequested) throw;
+            throw new TimeoutException("连接超时（20 秒），请检查网络、代理或 Endpoint");
+        }
+        return (proc.ExitCode, await stdoutTask, await stderrTask);
+    }
+
+    public static string ShortenRcloneError(string stderr, string stdout, int exitCode)
+    {
+        var text = (stderr ?? "") + "\n" + (stdout ?? "");
+        string hint =
+            text.Contains("SignatureDoesNotMatch", StringComparison.OrdinalIgnoreCase) ||
+            text.Contains("InvalidAccessKeyId", StringComparison.OrdinalIgnoreCase) ||
+            text.Contains("403") ? "密钥错误或无权限（403）" :
+            text.Contains("401") || text.Contains("Unauthorized", StringComparison.OrdinalIgnoreCase) ? "账号或密码错误（401）" :
+            text.Contains("NoSuchBucket", StringComparison.OrdinalIgnoreCase) ? "桶不存在" :
+            text.Contains("no such host", StringComparison.OrdinalIgnoreCase) ? "域名无法解析，请检查地址或网络" :
+            text.Contains("dial", StringComparison.OrdinalIgnoreCase) ||
+            text.Contains("timeout", StringComparison.OrdinalIgnoreCase) ||
+            text.Contains("connection refused", StringComparison.OrdinalIgnoreCase) ? "网络连接失败，请检查网络、端口或代理" : "";
+        var line = text.Split('\n').Select(l => l.Trim())
+            .FirstOrDefault(l => l.Length > 0 && !l.StartsWith("20")) ?? "";
+        var detail = Truncate(line, 120);
+        if (hint.Length > 0 && detail.Length > 0) return hint + "：" + detail;
+        if (hint.Length > 0) return hint;
+        return detail.Length > 0 ? detail : $"rclone 退出代码 {exitCode}";
+    }
+
+    private static string Truncate(string s, int max) =>
+        s == null ? "" : s.Length <= max ? s : s[..max] + "…";
 
     private static async Task<bool> WaitExitAsync(Process proc, int timeoutMs)
     {
         try
         {
-            using var cts = new System.Threading.CancellationTokenSource(timeoutMs);
+            using var cts = new CancellationTokenSource(timeoutMs);
             await proc.WaitForExitAsync(cts.Token);
             return true;
         }

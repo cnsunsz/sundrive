@@ -5,3 +5,5 @@ publish/
 .vs/
 rclone.exe
 *.zip
+assets/app.ico
+assets/icon.png
