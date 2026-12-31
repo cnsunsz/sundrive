@@ -27,6 +27,7 @@
 - v0.4.0：真正单文件版（内置压缩 `rclone.exe`，只需一个 `SunDrive.exe` 即可运行）；全链路零残留设计（Win32 Job Object 内核级防僵尸进程、退出自动优雅卸载并清理内置解压文件、临时 `rclone.conf` 与本地 VFS 缓存）
 - v0.4.1：内置「云端直移 / 复制」文件整理器（直接调用服务端 API 移动、复制、重命名与建目录，0 本地流量并自动刷新挂载盘）；全面修复 R2/S3 `acl = private` 导致的移动异常、SFTP 绝对路径与带密码私钥、WebDAV 局域网直连免代理与 Nextcloud 识别、FTP 并发断连（421）及自签证书忽略开关；修复卸载/删除存储后资源管理器残留红叉幽灵网络盘符问题（`/core/quit` 优雅退出 + `WNetCancelConnection2` + `SHChangeNotify` 即时清理）
 - v0.4.2：优化 R2 / S3 超过 5GB 超大文件服务端移动（`--s3-copy-cutoff 500M` + 8 并发分段服务端复制 + `--s3-disable-checksum` + `--timeout 5m`），避免大视频在 45s 超时中断或单段死等
+- v0.5.0：扩展至 **18 种存储后端**，新增 **123网盘、光鸭网盘**、Google Drive / OneDrive / Dropbox / pCloud / Yandex Disk（内置一键浏览器 OAuth 授权）、MEGA / Koofr、Amazon S3 / 阿里云 OSS / 腾讯云 COS / Backblaze B2；支持**自定义全局及单盘本地 VFS 缓存文件夹**（独立 `sundrive-vfs` 子目录，安全清理不误删其他文件）
 
 <!-- 截图占位：docs/screenshot.png -->
 
@@ -74,10 +75,11 @@ Windows 上也可以运行 `SunDrive.exe --selftest`。
 
 ## 路线图
 
-- [ ] Google Drive / OneDrive / Dropbox（OAuth 授权流程）
+- [x] Google Drive / OneDrive / Dropbox（OAuth 授权流程）
 - [ ] 挂载失败自动重试与断线重连
 - [x] 每盘流量/速度显示
 - [x] 深色模式
+- [x] 自定义本地缓存目录
 
 ## 许可证
 

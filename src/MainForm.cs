@@ -13,7 +13,7 @@ namespace SunDrive;
 
 public sealed class MainForm : Form
 {
-    public const string AppVersion = "v0.4.3";
+    public const string AppVersion = "v0.5.0";
     private const int MaxLogLines = 800;
 
     private readonly RcloneManager _manager = new();
@@ -31,6 +31,7 @@ public sealed class MainForm : Form
     private readonly PillButton _addBtn = new() { Text = "添加存储", Variant = ButtonVariant.Primary, Glyph = GlyphKind.Plus };
     private readonly PillButton _editBtn = new() { Text = "编辑", Variant = ButtonVariant.Secondary, Glyph = GlyphKind.Edit };
     private readonly PillButton _deleteBtn = new() { Text = "删除", Variant = ButtonVariant.Danger, Glyph = GlyphKind.Trash };
+    private readonly PillButton _cacheDirBtn = new() { Text = "缓存目录", Variant = ButtonVariant.Secondary, Glyph = GlyphKind.Folder };
     private readonly PillButton _mountAllBtn = new() { Text = "全部挂载", Variant = ButtonVariant.Secondary, Glyph = GlyphKind.Play };
     private readonly PillButton _unmountAllBtn = new() { Text = "全部卸载", Variant = ButtonVariant.Secondary, Glyph = GlyphKind.Stop };
 
@@ -224,6 +225,8 @@ public sealed class MainForm : Form
         _addBtn.Click += (_, _) => AddDrive();
         _editBtn.Click += (_, _) => EditDrive();
         _deleteBtn.Click += (_, _) => DeleteDrive();
+        _cacheDirBtn.Click += (_, _) => ConfigureGlobalCacheDir();
+        UpdateCacheDirTooltip();
         _mountAllBtn.Click += (_, _) =>
         {
             int count = 0;
@@ -247,6 +250,7 @@ public sealed class MainForm : Form
         Controls.Add(_addBtn);
         Controls.Add(_editBtn);
         Controls.Add(_deleteBtn);
+        Controls.Add(_cacheDirBtn);
         Controls.Add(_mountAllBtn);
         Controls.Add(_unmountAllBtn);
 
@@ -343,7 +347,10 @@ public sealed class MainForm : Form
         _editBtn.SetBounds(x, toolY, editW, btnH); x += editW + gap;
 
         int delW = _deleteBtn.MeasurePreferredWidth(78);
-        _deleteBtn.SetBounds(x, toolY, delW, btnH);
+        _deleteBtn.SetBounds(x, toolY, delW, btnH); x += delW + gap;
+
+        int cacheW = _cacheDirBtn.MeasurePreferredWidth(104);
+        _cacheDirBtn.SetBounds(x, toolY, cacheW, btnH);
 
         int unmountAllW = _unmountAllBtn.MeasurePreferredWidth(104);
         int mountAllW = _mountAllBtn.MeasurePreferredWidth(104);
@@ -564,7 +571,7 @@ public sealed class MainForm : Form
         {
             if (_manager.AnyMounted)
                 _toast.ShowToast("请先卸载所有存储后再清理缓存", isError: true);
-            else if (_manager.ClearCacheOnly())
+            else if (_manager.ClearCacheOnly(_config.CacheDir))
                 _toast.ShowToast("本地 VFS 缓存已清理");
             else
                 _toast.ShowToast("清理缓存时有文件被占用", isError: true);
@@ -647,6 +654,95 @@ public sealed class MainForm : Form
             return true;
         }
         catch { return false; }
+    }
+
+    private void UpdateCacheDirTooltip()
+    {
+        var eff = Core.ResolveCacheDir(null, _config, _manager.LocalDataDir);
+        _tips.SetToolTip(_cacheDirBtn, $"全局 VFS 缓存目录：{eff}\n点击可自定义到 D: 盘等大容量分区，或在单个存储中单独覆盖");
+    }
+
+    private void ConfigureGlobalCacheDir()
+    {
+        using var dlg = new Form
+        {
+            Text = "自定义缓存目录",
+            StartPosition = FormStartPosition.CenterParent,
+            FormBorderStyle = FormBorderStyle.FixedDialog,
+            MinimizeBox = false,
+            MaximizeBox = false,
+            Icon = Icon,
+        };
+        Theme.ApplyForm(dlg);
+        int S(double v) => Theme.Scale(this, v);
+        dlg.ClientSize = new Size(S(540), S(204));
+
+        var lbl = new Label
+        {
+            Text = "全局 VFS 缓存根目录（SunDrive 会在其中创建独立 sundrive-vfs 子目录，安全清理不误删其他文件）：",
+            Font = Theme.Caption, ForeColor = Theme.TextSecondary, BackColor = Theme.Background,
+            AutoSize = false, Bounds = new Rectangle(S(20), S(16), S(500), S(38)),
+        };
+        var tb = new RoundedTextBox
+        {
+            Text = _config.CacheDir ?? "",
+            Placeholder = $"默认：{_manager.CacheDir}",
+            BrowseButtonText = "浏览",
+            Bounds = new Rectangle(S(20), S(62), S(500), S(38)),
+        };
+        tb.BrowseClicked += (_, _) =>
+        {
+            using var fb = new FolderBrowserDialog
+            {
+                Description = "选择全局缓存根目录（建议选 D: 盘等剩余空间大的磁盘）",
+                UseDescriptionForTitle = true,
+                SelectedPath = tb.Text,
+            };
+            if (fb.ShowDialog(dlg) == DialogResult.OK) tb.Text = fb.SelectedPath;
+        };
+
+        var resetBtn = new PillButton { Text = "恢复默认", Variant = ButtonVariant.Secondary };
+        resetBtn.Click += (_, _) => tb.Text = "";
+        var clearBtn = new PillButton { Text = "清理缓存", Variant = ButtonVariant.Danger };
+        clearBtn.Click += (_, _) =>
+        {
+            if (_manager.AnyMounted)
+                MessageBox.Show(dlg, "请先卸载所有已挂载存储后再清理缓存。", "提示", MessageBoxButtons.OK, MessageBoxIcon.Information);
+            else if (_manager.ClearCacheOnly(tb.Text))
+                MessageBox.Show(dlg, "本地 VFS 缓存已清理完成。", "清理成功", MessageBoxButtons.OK, MessageBoxIcon.Information);
+        };
+        var okBtn = new PillButton { Text = "保存", Variant = ButtonVariant.Primary, Glyph = GlyphKind.Check, DialogResult = DialogResult.OK };
+        var cancelBtn = new PillButton { Text = "取消", Variant = ButtonVariant.Secondary, DialogResult = DialogResult.Cancel };
+
+        int bh = S(36), by = dlg.ClientSize.Height - bh - S(18);
+        int resetW = resetBtn.MeasurePreferredWidth(88);
+        int clearW = clearBtn.MeasurePreferredWidth(88);
+        int okW = okBtn.MeasurePreferredWidth(88);
+        int cancelW = cancelBtn.MeasurePreferredWidth(80);
+        resetBtn.SetBounds(S(20), by, resetW, bh);
+        clearBtn.SetBounds(resetBtn.Right + S(8), by, clearW, bh);
+        okBtn.SetBounds(dlg.ClientSize.Width - S(20) - okW, by, okW, bh);
+        cancelBtn.SetBounds(okBtn.Left - S(8) - cancelW, by, cancelW, bh);
+
+        dlg.Controls.AddRange(new Control[] { lbl, tb, resetBtn, clearBtn, cancelBtn, okBtn });
+        if (dlg.ShowDialog(this) != DialogResult.OK) return;
+
+        var newDir = (tb.Text ?? "").Trim();
+        if (newDir.Length > 0)
+        {
+            try { Directory.CreateDirectory(newDir); }
+            catch (Exception ex)
+            {
+                _toast.ShowToast("缓存目录无效：" + ex.Message, isError: true, durationMs: 3600);
+                return;
+            }
+        }
+        _config.CacheDir = newDir;
+        SaveConfig();
+        UpdateCacheDirTooltip();
+        UpdateDetailData();
+        var eff = Core.ResolveCacheDir(null, _config, _manager.LocalDataDir);
+        _toast.ShowToast($"缓存目录已设为：{eff}（重新挂载生效）", durationMs: 3200);
     }
 
     // ---------- Drive Actions ----------
@@ -1192,7 +1288,7 @@ public sealed class MainForm : Form
                 new Rectangle(U(16), circleRect.Bottom + U(14), Width - U(32), U(24)),
                 Theme.TextPrimary, TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter);
 
-            TextRenderer.DrawText(g, "支持 R2 / S3 / WebDAV / SFTP / FTP\n挂载为本地硬盘，自由读写", Theme.Caption,
+            TextRenderer.DrawText(g, "支持 123网盘 / 光鸭 / GDrive / OneDrive\nR2 / S3 / OSS / COS / WebDAV / SFTP / FTP", Theme.Caption,
                 new Rectangle(U(20), circleRect.Bottom + U(42), Width - U(40), U(42)),
                 Theme.TextSecondary, TextFormatFlags.HorizontalCenter | TextFormatFlags.Top | TextFormatFlags.WordBreak);
         }

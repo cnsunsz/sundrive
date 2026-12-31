@@ -265,6 +265,32 @@ public static class SelfTest
             args.Contains("--s3-disable-checksum") &&
             args[args.IndexOf("--timeout") + 1] == "5m");
 
+        // --- v0.5.0 123Pan, Guangyapan, OAuth drives, OSS/COS/B2 & custom cache dir ---
+        var p123 = new DriveConfig { Name = "123", Type = StorageType.Pan123, DriveLetter = "M", Url = "https://webdav-123pan.cn/webdav", Username = "13800000000", Password = "app-password" };
+        var gy = new DriveConfig { Name = "光鸭", Type = StorageType.GuangyaPan, DriveLetter = "G", Url = "http://127.0.0.1:5244/dav/guangya", Username = "admin", Password = "pw" };
+        var gd = new DriveConfig { Name = "GDrive", Type = StorageType.GoogleDrive, DriveLetter = "N", OAuthToken = "{\"access_token\":\"tok123\"}" };
+        var oss = new DriveConfig { Name = "OSS", Type = StorageType.AliyunOss, DriveLetter = "O", Endpoint = "https://oss-cn-hangzhou.aliyuncs.com", AccessKey = "ak", SecretKey = "sk", Bucket = "b1" };
+        var b2 = new DriveConfig { Name = "B2", Type = StorageType.BackblazeB2, DriveLetter = "B", AccessKey = "kid", SecretKey = "akey", Bucket = "b2b" };
+        var koofr = new DriveConfig { Name = "Koofr", Type = StorageType.Koofr, DriveLetter = "K", Username = "u@e.com", Password = "kpw" };
+        var multiConf = Core.BuildRcloneConf(new[] { p123, gy, gd, oss, b2, koofr });
+        Check("123pan & guangyapan generate webdav conf",
+            multiConf.Contains("https://webdav-123pan.cn/webdav") && multiConf.Contains("http://127.0.0.1:5244/dav/guangya"));
+        Check("gdrive, aliyun oss, b2, koofr conf valid",
+            multiConf.Contains("type = drive") && multiConf.Contains("provider = Alibaba") &&
+            multiConf.Contains("type = b2") && multiConf.Contains("password = "));
+        Check("oauth token encrypted in drives.json",
+            Core.SerializeConfig(new AppConfig { Drives = new List<DriveConfig> { gd } }, Protect).Contains("enc:") &&
+            !Core.SerializeConfig(new AppConfig { Drives = new List<DriveConfig> { gd } }, Protect).Contains("tok123"));
+        Check("parse rclone authorize token",
+            Core.ParseRcloneAuthToken("Paste --->\n{\"access_token\":\"abc\"}\n<---End paste") == "{\"access_token\":\"abc\"}");
+        var customCfg = new AppConfig { CacheDir = @"D:\MyCache" };
+        Check("custom global cache dir uses isolated sundrive-vfs subfolder",
+            Core.ResolveCacheDir(r2, customCfg, @"C:\Local").EndsWith("sundrive-vfs") &&
+            Core.ResolveCacheDir(r2, customCfg, @"C:\Local").StartsWith(@"D:\MyCache"));
+        var perDrive = r2.Clone(); perDrive.CacheDir = @"E:\FastSSD";
+        Check("per-drive cache dir overrides global cache dir",
+            Core.ResolveCacheDir(perDrive, customCfg, @"C:\Local").StartsWith(@"E:\FastSSD"));
+
         Console.WriteLine($"SunDrive self-test: {_passed} passed, {_failed} failed");
         return _failed == 0 ? 0 : 1;
     }

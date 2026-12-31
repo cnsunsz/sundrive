@@ -118,6 +118,41 @@ public static class Core
                     sb.AppendLine($"endpoint = {CleanIni(R2Endpoint(d))}");
                     sb.AppendLine("no_check_bucket = true");
                     break;
+                case StorageType.AwsS3:
+                    sb.AppendLine("type = s3");
+                    sb.AppendLine("provider = AWS");
+                    sb.AppendLine("env_auth = false");
+                    sb.AppendLine($"access_key_id = {CleanIni(d.AccessKey)}");
+                    sb.AppendLine($"secret_access_key = {CleanIni(d.SecretKey)}");
+                    if (!string.IsNullOrWhiteSpace(d.Region)) sb.AppendLine($"region = {CleanIni(d.Region)}");
+                    if (!string.IsNullOrWhiteSpace(d.Endpoint)) sb.AppendLine($"endpoint = {CleanIni(d.Endpoint)}");
+                    sb.AppendLine("no_check_bucket = true");
+                    break;
+                case StorageType.AliyunOss:
+                    sb.AppendLine("type = s3");
+                    sb.AppendLine("provider = Alibaba");
+                    sb.AppendLine("env_auth = false");
+                    sb.AppendLine($"access_key_id = {CleanIni(d.AccessKey)}");
+                    sb.AppendLine($"secret_access_key = {CleanIni(d.SecretKey)}");
+                    if (!string.IsNullOrWhiteSpace(d.Endpoint)) sb.AppendLine($"endpoint = {CleanIni(d.Endpoint)}");
+                    if (!string.IsNullOrWhiteSpace(d.Region)) sb.AppendLine($"region = {CleanIni(d.Region)}");
+                    sb.AppendLine("no_check_bucket = true");
+                    break;
+                case StorageType.TencentCos:
+                    sb.AppendLine("type = s3");
+                    sb.AppendLine("provider = TencentCOS");
+                    sb.AppendLine("env_auth = false");
+                    sb.AppendLine($"access_key_id = {CleanIni(d.AccessKey)}");
+                    sb.AppendLine($"secret_access_key = {CleanIni(d.SecretKey)}");
+                    if (!string.IsNullOrWhiteSpace(d.Endpoint)) sb.AppendLine($"endpoint = {CleanIni(d.Endpoint)}");
+                    if (!string.IsNullOrWhiteSpace(d.Region)) sb.AppendLine($"region = {CleanIni(d.Region)}");
+                    sb.AppendLine("no_check_bucket = true");
+                    break;
+                case StorageType.BackblazeB2:
+                    sb.AppendLine("type = b2");
+                    sb.AppendLine($"account = {CleanIni(d.AccessKey)}");
+                    sb.AppendLine($"key = {CleanIni(d.SecretKey)}");
+                    break;
                 case StorageType.S3Compatible:
                     sb.AppendLine("type = s3");
                     sb.AppendLine("provider = Other");
@@ -129,12 +164,49 @@ public static class Core
                     sb.AppendLine("no_check_bucket = true");
                     break;
                 case StorageType.WebDav:
+                case StorageType.Pan123:
+                case StorageType.GuangyaPan:
                     sb.AppendLine("type = webdav");
                     var davUrl = CleanIni(d.Url);
                     sb.AppendLine($"url = {davUrl}");
-                    sb.AppendLine($"vendor = {DetectWebDavVendor(davUrl)}");
+                    sb.AppendLine($"vendor = {(d.Type == StorageType.WebDav ? DetectWebDavVendor(davUrl) : "other")}");
                     if (!string.IsNullOrWhiteSpace(d.Username)) sb.AppendLine($"user = {CleanIni(d.Username)}");
                     if (!string.IsNullOrEmpty(d.Password)) sb.AppendLine($"pass = {Obscure(d.Password)}");
+                    break;
+                case StorageType.GoogleDrive:
+                    sb.AppendLine("type = drive");
+                    sb.AppendLine("scope = drive");
+                    sb.AppendLine($"token = {CleanIni(d.OAuthToken)}");
+                    break;
+                case StorageType.OneDrive:
+                    sb.AppendLine("type = onedrive");
+                    sb.AppendLine($"token = {CleanIni(d.OAuthToken)}");
+                    if (!string.IsNullOrWhiteSpace(d.OneDriveDriveId))
+                        sb.AppendLine($"drive_id = {CleanIni(d.OneDriveDriveId)}");
+                    sb.AppendLine($"drive_type = {(string.IsNullOrWhiteSpace(d.OneDriveDriveType) ? "personal" : CleanIni(d.OneDriveDriveType))}");
+                    break;
+                case StorageType.Dropbox:
+                    sb.AppendLine("type = dropbox");
+                    sb.AppendLine($"token = {CleanIni(d.OAuthToken)}");
+                    break;
+                case StorageType.PCloud:
+                    sb.AppendLine("type = pcloud");
+                    sb.AppendLine($"token = {CleanIni(d.OAuthToken)}");
+                    break;
+                case StorageType.YandexDisk:
+                    sb.AppendLine("type = yandex");
+                    sb.AppendLine($"token = {CleanIni(d.OAuthToken)}");
+                    break;
+                case StorageType.Mega:
+                    sb.AppendLine("type = mega");
+                    sb.AppendLine($"user = {CleanIni(d.Username)}");
+                    if (!string.IsNullOrEmpty(d.Password)) sb.AppendLine($"pass = {Obscure(d.Password)}");
+                    break;
+                case StorageType.Koofr:
+                    sb.AppendLine("type = koofr");
+                    sb.AppendLine("provider = koofr");
+                    sb.AppendLine($"user = {CleanIni(d.Username)}");
+                    if (!string.IsNullOrEmpty(d.Password)) sb.AppendLine($"password = {Obscure(d.Password)}");
                     break;
                 case StorageType.Sftp:
                     sb.AppendLine("type = sftp");
@@ -275,7 +347,7 @@ public static class Core
             "--stats-one-line",
             "--stats-log-level", "NOTICE",
         };
-        if (StorageTypeNames.IsObjectStorage(d.Type))
+        if (StorageTypeNames.IsS3Backend(d.Type))
         {
             args.Add("--s3-chunk-size");
             args.Add("64M");
@@ -287,6 +359,11 @@ public static class Core
             args.Add("--no-modtime");
             args.Add("--no-checksum");
         }
+        else if (d.Type == StorageType.BackblazeB2)
+        {
+            args.Add("--b2-chunk-size");
+            args.Add("64M");
+        }
         if (d.SkipTlsVerify) args.Add("--no-check-certificate");
         return args;
     }
@@ -294,17 +371,65 @@ public static class Core
     /// <summary>Human-readable endpoint/target summary for display in the UI.</summary>
     public static string FriendlyEndpoint(DriveConfig d)
     {
+        if (StorageTypeNames.IsObjectStorage(d.Type))
+        {
+            var sub = string.IsNullOrWhiteSpace(d.RemotePath) ? "" : "/" + d.RemotePath.Trim().Replace('\\', '/').Trim('/');
+            return string.IsNullOrWhiteSpace(d.Bucket) ? CleanIni(d.Endpoint) : $"{d.Bucket.Trim()}{sub}";
+        }
+        if (StorageTypeNames.IsWebDavFamily(d.Type))
+            return CleanIni(d.Url);
+        if (StorageTypeNames.IsOAuthBackend(d.Type))
+        {
+            var sub = NormalizeRelPath(d.RemotePath);
+            return sub.Length > 0 ? $"/{sub}" : $"{StorageTypeNames.Display(d.Type)} 根目录";
+        }
+        if (d.Type is StorageType.Mega or StorageType.Koofr)
+        {
+            var sub = NormalizeRelPath(d.RemotePath);
+            return sub.Length > 0 ? $"{CleanIni(d.Username)}:/{sub}" : CleanIni(d.Username);
+        }
         return d.Type switch
         {
-            StorageType.CloudflareR2 => string.IsNullOrWhiteSpace(d.Bucket)
-                ? R2Endpoint(d) : $"{d.Bucket.Trim()}{(string.IsNullOrWhiteSpace(d.RemotePath) ? "" : "/" + d.RemotePath.Trim().Replace('\\', '/').Trim('/'))}",
-            StorageType.S3Compatible => string.IsNullOrWhiteSpace(d.Bucket)
-                ? CleanIni(d.Endpoint) : $"{d.Bucket.Trim()}{(string.IsNullOrWhiteSpace(d.RemotePath) ? "" : "/" + d.RemotePath.Trim().Replace('\\', '/').Trim('/'))}",
-            StorageType.WebDav => CleanIni(d.Url),
             StorageType.Sftp or StorageType.Ftp =>
                 $"{CleanIni(d.Host)}{(d.Port > 0 ? ":" + d.Port : "")}{(string.IsNullOrWhiteSpace(d.RemotePath) ? "" : "/" + d.RemotePath.Trim().Replace('\\', '/').Trim('/'))}",
             _ => RemoteTarget(d),
         };
+    }
+
+    /// <summary>Resolve effective VFS cache directory. When the user specifies a custom
+    /// directory (per-drive or global), we always isolate cache files inside a dedicated
+    /// `sundrive-vfs` subfolder so cleanup never touches unrelated user files.</summary>
+    public static string ResolveCacheDir(DriveConfig drive, AppConfig config, string defaultLocalDataDir)
+    {
+        var custom = !string.IsNullOrWhiteSpace(drive?.CacheDir) ? drive.CacheDir.Trim()
+            : !string.IsNullOrWhiteSpace(config?.CacheDir) ? config.CacheDir.Trim()
+            : "";
+        if (custom.Length > 0)
+            return System.IO.Path.Combine(custom, "sundrive-vfs");
+        return System.IO.Path.Combine(defaultLocalDataDir, "cache");
+    }
+
+    /// <summary>Extract OAuth JSON token printed by `rclone authorize`.</summary>
+    public static string ParseRcloneAuthToken(string output)
+    {
+        if (string.IsNullOrWhiteSpace(output)) return null;
+        int startMarker = output.IndexOf("--->", StringComparison.Ordinal);
+        int endMarker = output.IndexOf("<---", StringComparison.Ordinal);
+        if (startMarker >= 0 && endMarker > startMarker)
+        {
+            var slice = output[(startMarker + 4)..endMarker].Trim();
+            if (slice.StartsWith("{", StringComparison.Ordinal) && slice.EndsWith("}", StringComparison.Ordinal))
+                return slice;
+        }
+        // Fallback: find any single JSON line containing "access_token"
+        foreach (var line in output.Split('\n'))
+        {
+            var t = line.Trim();
+            if (t.StartsWith("{", StringComparison.Ordinal) && t.EndsWith("}", StringComparison.Ordinal) &&
+                t.Contains("access_token", StringComparison.OrdinalIgnoreCase))
+                return t;
+        }
+        return null;
     }
 
     // ---------- mount arguments ----------
@@ -358,7 +483,7 @@ public static class Core
             args.Add("--rc-pass");
             args.Add(rcPass ?? "");
         }
-        if (StorageTypeNames.IsObjectStorage(d.Type))
+        if (StorageTypeNames.IsS3Backend(d.Type))
         {
             args.Add("--s3-chunk-size");
             args.Add("64M");
@@ -369,6 +494,11 @@ public static class Core
             args.Add("--s3-disable-checksum");
             args.Add("--no-modtime");
             args.Add("--no-checksum");
+        }
+        else if (d.Type == StorageType.BackblazeB2)
+        {
+            args.Add("--b2-chunk-size");
+            args.Add("64M");
         }
         if (d.ReadOnly) args.Add("--read-only");
         if (d.SkipTlsVerify) args.Add("--no-check-certificate");
@@ -452,12 +582,14 @@ public static class Core
             DarkMode = config.DarkMode,
             LogExpanded = config.LogExpanded,
             UseSystemProxy = config.UseSystemProxy,
+            CacheDir = config.CacheDir ?? "",
         };
         foreach (var d in config.Drives)
         {
             var c = d.Clone();
             if (!string.IsNullOrEmpty(c.SecretKey)) c.SecretKey = SecretPrefix + protect(c.SecretKey);
             if (!string.IsNullOrEmpty(c.Password)) c.Password = SecretPrefix + protect(c.Password);
+            if (!string.IsNullOrEmpty(c.OAuthToken)) c.OAuthToken = SecretPrefix + protect(c.OAuthToken);
             copy.Drives.Add(c);
         }
         return JsonSerializer.Serialize(copy, JsonOptions);
@@ -477,14 +609,17 @@ public static class Core
             seenIds.Add(d.Id);
             d.Name ??= ""; d.Endpoint ??= ""; d.Region ??= ""; d.Bucket ??= "";
             d.AccountId ??= ""; d.AccessKey ??= ""; d.Url ??= ""; d.Host ??= "";
-            d.Username ??= ""; d.KeyFile ??= ""; d.RemotePath ??= "";
+            d.Username ??= ""; d.KeyFile ??= ""; d.RemotePath ??= ""; d.CacheDir ??= "";
+            d.OneDriveDriveId ??= ""; d.OneDriveDriveType ??= "personal";
             d.CacheMaxSize = string.IsNullOrWhiteSpace(d.CacheMaxSize) ? "50G" : d.CacheMaxSize;
             d.DriveLetter = (d.DriveLetter ?? "R").Trim().ToUpperInvariant();
             if (d.DriveLetter.Length != 1 || d.DriveLetter[0] < 'C' || d.DriveLetter[0] > 'Z')
                 d.DriveLetter = "R";
             d.SecretKey = UnprotectField(d.SecretKey, unprotect, onSecretError);
             d.Password = UnprotectField(d.Password, unprotect, onSecretError);
+            d.OAuthToken = UnprotectField(d.OAuthToken, unprotect, onSecretError);
         }
+        config.CacheDir ??= "";
         return config;
     }
 

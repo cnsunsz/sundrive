@@ -8,12 +8,39 @@ using System.Windows.Forms;
 
 namespace SunDrive;
 
-/// <summary>Modern add/edit storage dialog with explicit DPI scaling, working-area
-/// height clamping, native placeholders, password visibility toggle, private-key
-/// file picker, automatic R2/S3 bucket listing, and one-click connection test
-/// across all storage backends.</summary>
+/// <summary>Modern add/edit storage dialog supporting 18 providers across
+/// Personal/CN drives (123Pan, Guangyapan, Google Drive, OneDrive, Dropbox,
+/// MEGA, pCloud, Koofr, Yandex), Enterprise Object Storage (R2, AWS S3, Aliyun OSS,
+/// Tencent COS, Backblaze B2, S3 Compatible), and NAS protocols (WebDAV, SFTP, FTP).
+/// Includes one-click OAuth browser login, R2/S3/B2 auto-bucket loading,
+/// per-drive custom cache folder picker, and connection testing.</summary>
 public sealed class EditDriveForm : Form
 {
+    private static readonly StorageType[] OrderedTypes =
+    {
+        // Domestic & Personal
+        StorageType.Pan123,
+        StorageType.GuangyaPan,
+        StorageType.GoogleDrive,
+        StorageType.OneDrive,
+        StorageType.Dropbox,
+        StorageType.Mega,
+        StorageType.PCloud,
+        StorageType.Koofr,
+        StorageType.YandexDisk,
+        // Enterprise Object Storage
+        StorageType.CloudflareR2,
+        StorageType.AwsS3,
+        StorageType.AliyunOss,
+        StorageType.TencentCos,
+        StorageType.BackblazeB2,
+        StorageType.S3Compatible,
+        // NAS / Protocols
+        StorageType.WebDav,
+        StorageType.Sftp,
+        StorageType.Ftp,
+    };
+
     private readonly DriveConfig _drive;
     private readonly HashSet<string> _usedLetters;
     private readonly string _originalLetter;
@@ -22,9 +49,11 @@ public sealed class EditDriveForm : Form
     private readonly Dictionary<string, Row> _rows = new();
     private readonly List<Section> _sections = new();
 
+    private readonly ComboBox _catBox = new() { DropDownStyle = ComboBoxStyle.DropDownList, IntegralHeight = false };
     private readonly ComboBox _typeBox = new() { DropDownStyle = ComboBoxStyle.DropDownList, IntegralHeight = false };
     private readonly ComboBox _letterBox = new() { DropDownStyle = ComboBoxStyle.DropDownList, IntegralHeight = false };
     private readonly ComboBox _bucketBox = new() { DropDownStyle = ComboBoxStyle.DropDown, IntegralHeight = false };
+    private readonly RoundedComboHost _catHost;
     private readonly RoundedComboHost _typeHost;
     private readonly RoundedComboHost _letterHost;
     private readonly RoundedComboHost _bucketHost;
@@ -32,13 +61,31 @@ public sealed class EditDriveForm : Form
     private readonly PillButton _loadBucketsBtn = new() { Text = "刷新桶列表", Variant = ButtonVariant.Secondary, Glyph = GlyphKind.Refresh };
     private readonly Label _bucketStatus = new()
     {
-        Font = Theme.Caption,
-        ForeColor = Theme.TextSecondary,
-        AutoSize = false,
-        BackColor = Theme.Card,
-        Visible = false,
-        TextAlign = ContentAlignment.MiddleLeft,
+        Font = Theme.Caption, ForeColor = Theme.TextSecondary, AutoSize = false,
+        BackColor = Theme.Card, Visible = false, TextAlign = ContentAlignment.MiddleLeft,
     };
+
+    // OAuth row controls
+    private readonly PillButton _oauthBtn = new() { Text = "浏览器授权登录", Variant = ButtonVariant.Primary, Glyph = GlyphKind.Plug };
+    private readonly Label _oauthStatus = new()
+    {
+        Font = Theme.Caption, ForeColor = Theme.TextSecondary, AutoSize = false,
+        BackColor = Theme.Card, TextAlign = ContentAlignment.MiddleLeft,
+    };
+    private string _oauthToken = "";
+    private string _oneDriveDriveId = "";
+    private string _oneDriveDriveType = "personal";
+    private bool _authorizing;
+
+    // Inline provider guide banner
+    private readonly Label _guideLabel = new()
+    {
+        Font = Theme.Caption, ForeColor = Theme.TextSecondary, AutoSize = false,
+        BackColor = Theme.Card, TextAlign = ContentAlignment.MiddleLeft,
+    };
+
+    private List<StorageType> _visibleTypes = new();
+    private bool _updatingTypeDropdown;
 
     private readonly System.Windows.Forms.Timer _debounce = new() { Interval = 800 };
     private CancellationTokenSource _probeCts;
@@ -65,6 +112,8 @@ public sealed class EditDriveForm : Form
         public Label Label;
         public Control Control;
         public bool IsBucket;
+        public bool IsOAuth;
+        public bool IsGuide;
         public bool Visible = true;
     }
 
@@ -75,22 +124,36 @@ public sealed class EditDriveForm : Form
         public List<Row> Rows = new();
     }
 
+    private static readonly StorageType[] AllS3Types =
+        { StorageType.CloudflareR2, StorageType.AwsS3, StorageType.AliyunOss, StorageType.TencentCos, StorageType.S3Compatible };
+    private static readonly StorageType[] AllObjectTypes =
+        { StorageType.CloudflareR2, StorageType.AwsS3, StorageType.AliyunOss, StorageType.TencentCos, StorageType.BackblazeB2, StorageType.S3Compatible };
+    private static readonly StorageType[] AllWebDavTypes =
+        { StorageType.WebDav, StorageType.Pan123, StorageType.GuangyaPan };
+    private static readonly StorageType[] AllUserPassTypes =
+        { StorageType.WebDav, StorageType.Pan123, StorageType.GuangyaPan, StorageType.Sftp, StorageType.Ftp, StorageType.Mega, StorageType.Koofr };
+
     private static readonly (string Key, string Label, string Placeholder, bool Secret, StorageType[] Types)[] FieldDefs =
     {
         ("AccountId", "账号 ID（R2）", "32 位 Cloudflare Account ID", false, new[] { StorageType.CloudflareR2 }),
-        ("Endpoint",  "Endpoint（可空）", "https://...", false, new[] { StorageType.CloudflareR2, StorageType.S3Compatible }),
-        ("Region",    "Region（可空）", "例如 us-east-1 或 auto", false, new[] { StorageType.S3Compatible }),
-        ("AccessKey", "Access Key ID", "粘贴 Access Key ID", false, new[] { StorageType.CloudflareR2, StorageType.S3Compatible }),
-        ("SecretKey", "Secret Access Key", "粘贴 Secret Access Key", true, new[] { StorageType.CloudflareR2, StorageType.S3Compatible }),
-        ("Url",       "WebDAV 地址", "https://dav.example.com/dav", false, new[] { StorageType.WebDav }),
+        ("Endpoint",  "Endpoint", "例如 https://oss-cn-hangzhou.aliyuncs.com", false, AllS3Types),
+        ("Region",    "Region（可空）", "例如 us-east-1 / ap-shanghai / auto", false, new[] { StorageType.AwsS3, StorageType.AliyunOss, StorageType.TencentCos, StorageType.S3Compatible }),
+        ("AccessKey", "Access Key / Key ID", "粘贴 Access Key ID（B2 填 Key ID）", false, AllObjectTypes),
+        ("SecretKey", "Secret Key", "粘贴 Secret Access Key（B2 填 Application Key）", true, AllObjectTypes),
+        ("Url",       "WebDAV 地址", "https://...", false, AllWebDavTypes),
         ("Host",      "服务器主机", "例如 192.168.1.10 或 nas.example.com", false, new[] { StorageType.Sftp, StorageType.Ftp }),
         ("Port",      "端口（0=默认）", "SFTP 默认 22，FTP 默认 21", false, new[] { StorageType.Sftp, StorageType.Ftp }),
-        ("Username",  "用户名", "输入登录用户名", false, new[] { StorageType.WebDav, StorageType.Sftp, StorageType.Ftp }),
-        ("Password",  "密码", "输入登录密码", true, new[] { StorageType.WebDav, StorageType.Sftp, StorageType.Ftp }),
+        ("Username",  "账号 / 用户名", "输入用户名或邮箱", false, AllUserPassTypes),
+        ("Password",  "密码 / 应用密码", "输入密码（123网盘/Koofr 请填应用密码）", true, AllUserPassTypes),
         ("KeyFile",   "私钥路径（可空）", "例如 C:\\Users\\...\\.ssh\\id_ed25519", false, new[] { StorageType.Sftp }),
     };
 
     private int U(double v) => Theme.Scale(this, v);
+
+    private StorageType SelectedType =>
+        _typeBox.SelectedIndex >= 0 && _typeBox.SelectedIndex < _visibleTypes.Count
+            ? _visibleTypes[_typeBox.SelectedIndex]
+            : StorageType.CloudflareR2;
 
     public EditDriveForm(DriveConfig drive, IEnumerable<string> usedLetters, RcloneManager manager)
     {
@@ -98,6 +161,9 @@ public sealed class EditDriveForm : Form
         _usedLetters = new HashSet<string>(usedLetters, StringComparer.OrdinalIgnoreCase);
         _originalLetter = drive.DriveLetter;
         _manager = manager;
+        _oauthToken = drive.OAuthToken ?? "";
+        _oneDriveDriveId = drive.OneDriveDriveId ?? "";
+        _oneDriveDriveType = string.IsNullOrWhiteSpace(drive.OneDriveDriveType) ? "personal" : drive.OneDriveDriveType;
 
         bool isNew = string.IsNullOrWhiteSpace(drive.Name);
         Text = isNew ? "添加云存储" : "编辑云存储";
@@ -107,12 +173,11 @@ public sealed class EditDriveForm : Form
         Theme.ApplyForm(this);
         Icon = Theme.LoadAppIcon();
 
-        // Clamp window size safely to screen working area at any DPI
         var wa = Screen.FromPoint(Cursor.Position).WorkingArea;
-        int initW = Math.Min(U(660), wa.Width - U(40));
-        int initH = Math.Min(U(740), wa.Height - U(48));
+        int initW = Math.Min(U(680), wa.Width - U(40));
+        int initH = Math.Min(U(780), wa.Height - U(48));
         ClientSize = new Size(initW, initH);
-        MinimumSize = new Size(Math.Min(U(560), wa.Width - U(40)), Math.Min(U(500), wa.Height - U(48)));
+        MinimumSize = new Size(Math.Min(U(580), wa.Width - U(40)), Math.Min(U(520), wa.Height - U(48)));
 
         // ---- Header ----
         _header = new Panel { Dock = DockStyle.Top, BackColor = Theme.Background };
@@ -126,7 +191,8 @@ public sealed class EditDriveForm : Form
         };
         _subLbl = new Label
         {
-            Text = isNew ? "配置云存储连接，支持测试连接与自动读取 R2 / S3 桶列表" : $"正在编辑「{drive.Name}」({drive.DriveLetter}:)",
+            Text = isNew ? "支持 123网盘 / 光鸭网盘 / Google Drive / OneDrive / R2 / S3 / OSS / COS / WebDAV / SFTP / FTP"
+                         : $"正在编辑「{drive.Name}」({drive.DriveLetter}:)",
             Font = Theme.Caption,
             ForeColor = Theme.TextSecondary,
             BackColor = Theme.Background,
@@ -144,14 +210,24 @@ public sealed class EditDriveForm : Form
 
         // ---- Basic Group ----
         var basic = MakeSection("基本信息");
-        var nameTb = TextBoxFor("Name", drive.Name, "例如：我的 Cloudflare R2");
-        AddRow(basic, null, "名称", nameTb);
+        AddRow(basic, null, "名称", TextBoxFor("Name", drive.Name, "例如：我的 123网盘 / Cloudflare R2"));
 
-        foreach (var t in Enum.GetValues<StorageType>()) _typeBox.Items.Add(StorageTypeNames.Display(t));
-        _typeBox.SelectedIndex = Math.Clamp((int)drive.Type, 0, _typeBox.Items.Count - 1);
+        _catBox.Items.AddRange(new object[]
+        {
+            "全部分类",
+            "个人网盘（123网盘 / 光鸭 / Google Drive / OneDrive…）",
+            "对象存储（R2 / Amazon S3 / 阿里云 OSS / 腾讯云 COS / B2…）",
+            "NAS 与协议（WebDAV / SFTP / FTP）",
+        });
+        _catBox.SelectedIndex = 0;
+        _catHost = new RoundedComboHost(_catBox);
+        _catBox.SelectedIndexChanged += (_, _) => PopulateTypeDropdown(SelectedType);
+        AddRow(basic, null, "存储分类", _catHost);
+
         _typeHost = new RoundedComboHost(_typeBox);
         _typeBox.SelectedIndexChanged += (_, _) =>
         {
+            if (_updatingTypeDropdown) return;
             _lastAutoSignature = "";
             SetBucketStatus("", false);
             UpdateFieldVisibility();
@@ -175,6 +251,9 @@ public sealed class EditDriveForm : Form
 
         // ---- Connection Group ----
         var conn = MakeSection("连接信息");
+        AddGuideRow(conn);
+        AddOAuthRow(conn);
+
         foreach (var (key, label, placeholder, secret, _) in FieldDefs)
         {
             var value = key == "Port"
@@ -197,9 +276,15 @@ public sealed class EditDriveForm : Form
         AddBucketRow(conn);
 
         // ---- Options Group ----
-        var options = MakeSection("挂载选项");
+        var options = MakeSection("挂载与缓存选项");
         AddRow(options, null, "远程子目录（可空）", TextBoxFor("RemotePath", drive.RemotePath, "例如 photos/2026（SFTP 以 / 开头为绝对路径）"));
         AddRow(options, null, "本地缓存上限", TextBoxFor("CacheMaxSize", drive.CacheMaxSize, "50G / 500M / off"));
+
+        var cacheDirTb = TextBoxFor("CacheDir", drive.CacheDir, "留空使用全局缓存目录（建议选 D: 盘等大容量盘）");
+        cacheDirTb.BrowseButtonText = "浏览";
+        cacheDirTb.BrowseClicked += (_, _) => BrowseCacheDir(cacheDirTb);
+        AddRow(options, null, "自定义缓存目录", cacheDirTb);
+
         var autoMount = new IosToggle { Text = "开机自动挂载该存储", Checked = drive.AutoMount };
         var readOnly = new IosToggle { Text = "只读挂载（默认完整可读写）", Checked = drive.ReadOnly };
         var skipTls = new IosToggle { Text = "忽略 HTTPS/TLS 证书错误（自签 NAS/MinIO 证书）", Checked = drive.SkipTlsVerify };
@@ -216,11 +301,8 @@ public sealed class EditDriveForm : Form
         _okBtn = new PillButton { Text = "保存配置", Variant = ButtonVariant.Primary, Glyph = GlyphKind.Check };
         _testStatusLbl = new Label
         {
-            Font = Theme.Caption,
-            ForeColor = Theme.TextSecondary,
-            BackColor = Theme.Background,
-            AutoSize = false,
-            TextAlign = ContentAlignment.MiddleLeft,
+            Font = Theme.Caption, ForeColor = Theme.TextSecondary, BackColor = Theme.Background,
+            AutoSize = false, TextAlign = ContentAlignment.MiddleLeft,
         };
 
         _testBtn.Click += async (_, _) => await TestConnectionAsync();
@@ -239,6 +321,7 @@ public sealed class EditDriveForm : Form
 
         _debounce.Tick += async (_, _) => { _debounce.Stop(); await LoadBucketsAsync(manual: false); };
         _loadBucketsBtn.Click += async (_, _) => await LoadBucketsAsync(manual: true);
+        _oauthBtn.Click += async (_, _) => await AuthorizeOAuthAsync();
 
         KeyPreview = true;
         KeyDown += (_, e) =>
@@ -262,8 +345,34 @@ public sealed class EditDriveForm : Form
             Animator.Animate((this, "dlgfade"), 0f, 1f, 170, v => { if (!IsDisposed) Opacity = v; }, Animator.EaseOutCubic);
         };
 
+        PopulateTypeDropdown(drive.Type);
+        UpdateOAuthStatusLabel();
         UpdateFieldVisibility();
         ScheduleBucketLoad();
+    }
+
+    private void PopulateTypeDropdown(StorageType preferred)
+    {
+        _updatingTypeDropdown = true;
+        try
+        {
+            var cat = (StorageCategory)_catBox.SelectedIndex;
+            _visibleTypes = OrderedTypes
+                .Where(t => cat == StorageCategory.All || StorageTypeNames.CategoryOf(t) == cat)
+                .ToList();
+            _typeBox.BeginUpdate();
+            _typeBox.Items.Clear();
+            foreach (var t in _visibleTypes)
+                _typeBox.Items.Add(StorageTypeNames.Display(t));
+            int idx = _visibleTypes.IndexOf(preferred);
+            _typeBox.SelectedIndex = idx >= 0 ? idx : 0;
+            _typeBox.EndUpdate();
+        }
+        finally
+        {
+            _updatingTypeDropdown = false;
+        }
+        UpdateFieldVisibility();
     }
 
     // ---------- Construction Helpers ----------
@@ -287,12 +396,8 @@ public sealed class EditDriveForm : Form
         {
             row.Label = new Label
             {
-                Text = label,
-                Font = Theme.Body,
-                ForeColor = Theme.TextPrimary,
-                AutoSize = false,
-                BackColor = Theme.Card,
-                TextAlign = ContentAlignment.MiddleLeft,
+                Text = label, Font = Theme.Body, ForeColor = Theme.TextPrimary,
+                AutoSize = false, BackColor = Theme.Card, TextAlign = ContentAlignment.MiddleLeft,
             };
             row.Panel.Controls.Add(row.Label);
         }
@@ -302,18 +407,39 @@ public sealed class EditDriveForm : Form
         if (key != null) _rows[key] = row;
     }
 
+    private void AddGuideRow(Section section)
+    {
+        var row = new Row { Key = "__guide", IsGuide = true, Panel = new Panel { BackColor = Theme.Card } };
+        row.Panel.Controls.Add(_guideLabel);
+        section.Card.Controls.Add(row.Panel);
+        section.Rows.Add(row);
+        _rows["__guide"] = row;
+    }
+
+    private void AddOAuthRow(Section section)
+    {
+        var row = new Row { Key = "__oauth", IsOAuth = true, Panel = new Panel { BackColor = Theme.Card } };
+        row.Label = new Label
+        {
+            Text = "账号授权", Font = Theme.Body, ForeColor = Theme.TextPrimary,
+            AutoSize = false, BackColor = Theme.Card, TextAlign = ContentAlignment.MiddleLeft,
+        };
+        row.Panel.Controls.Add(row.Label);
+        row.Panel.Controls.Add(_oauthBtn);
+        row.Panel.Controls.Add(_oauthStatus);
+        section.Card.Controls.Add(row.Panel);
+        section.Rows.Add(row);
+        _rows["__oauth"] = row;
+    }
+
     private void AddBucketRow(Section section)
     {
         _fields["Bucket"] = _bucketBox;
         var row = new Row { Key = "Bucket", IsBucket = true, Panel = new Panel { BackColor = Theme.Card } };
         row.Label = new Label
         {
-            Text = "桶名 (Bucket)",
-            Font = Theme.Body,
-            ForeColor = Theme.TextPrimary,
-            AutoSize = false,
-            BackColor = Theme.Card,
-            TextAlign = ContentAlignment.MiddleLeft,
+            Text = "桶名 (Bucket)", Font = Theme.Body, ForeColor = Theme.TextPrimary,
+            AutoSize = false, BackColor = Theme.Card, TextAlign = ContentAlignment.MiddleLeft,
         };
         row.Panel.Controls.Add(row.Label);
         row.Panel.Controls.Add(_bucketHost);
@@ -340,6 +466,18 @@ public sealed class EditDriveForm : Form
         };
         if (dlg.ShowDialog(this) == DialogResult.OK)
             tb.Text = dlg.FileName;
+    }
+
+    private void BrowseCacheDir(RoundedTextBox tb)
+    {
+        using var dlg = new FolderBrowserDialog
+        {
+            Description = "选择该存储专用的本地 VFS 缓存文件夹（留空则使用全局缓存目录）",
+            UseDescriptionForTitle = true,
+            SelectedPath = tb.Text,
+        };
+        if (dlg.ShowDialog(this) == DialogResult.OK)
+            tb.Text = dlg.SelectedPath;
     }
 
     // ---------- Explicit DPI Layout ----------
@@ -382,7 +520,7 @@ public sealed class EditDriveForm : Form
             int contentW = Math.Max(available, U(500));
             int margin = U(22);
             int cardW = contentW - margin * 2;
-            int labelW = U(142);
+            int labelW = U(144);
             int rowH = U(52);
             int inputH = U(36);
 
@@ -401,14 +539,33 @@ public sealed class EditDriveForm : Form
                 {
                     row.Panel.Visible = row.Visible;
                     if (!row.Visible) continue;
-                    int h = row.IsBucket && _bucketStatus.Visible ? U(80) : rowH;
                     int rowW = cardW - U(32);
+
+                    if (row.IsGuide)
+                    {
+                        var sz = TextRenderer.MeasureText(_guideLabel.Text, Theme.Caption,
+                            new Size(Math.Max(U(120), rowW - U(16)), int.MaxValue), TextFormatFlags.WordBreak);
+                        int gh = Math.Max(U(34), sz.Height + U(12));
+                        row.Panel.SetBounds(U(16), rowY, rowW, gh);
+                        _guideLabel.SetBounds(U(4), 0, rowW - U(8), gh);
+                        rowY += gh + U(4);
+                        continue;
+                    }
+
+                    int h = row.IsBucket && _bucketStatus.Visible ? U(80) : rowH;
                     row.Panel.SetBounds(U(16), rowY, rowW, h);
                     int ctrlX = labelW + U(8);
                     int ctrlW = Math.Max(U(120), rowW - ctrlX);
                     row.Label?.SetBounds(0, 0, labelW, rowH);
 
-                    if (row.IsBucket)
+                    if (row.IsOAuth)
+                    {
+                        int btnW = _oauthBtn.MeasurePreferredWidth(148);
+                        int boxY = (rowH - inputH) / 2;
+                        _oauthBtn.SetBounds(ctrlX, boxY, btnW, inputH);
+                        _oauthStatus.SetBounds(ctrlX + btnW + U(12), boxY, Math.Max(U(60), ctrlW - btnW - U(12)), inputH);
+                    }
+                    else if (row.IsBucket)
                     {
                         int btnW = _loadBucketsBtn.MeasurePreferredWidth(114);
                         int boxY = (rowH - inputH) / 2;
@@ -426,7 +583,7 @@ public sealed class EditDriveForm : Form
                     {
                         row.Control.SetBounds(ctrlX, (rowH - inputH) / 2, ctrlW, inputH);
                         if (row.Control is RoundedComboHost host)
-                            host.Combo.DropDownHeight = U(220);
+                            host.Combo.DropDownHeight = U(240);
                     }
                     rowY += h;
                 }
@@ -451,13 +608,73 @@ public sealed class EditDriveForm : Form
         LayoutContent();
     }
 
+    private void UpdateOAuthStatusLabel()
+    {
+        if (!string.IsNullOrWhiteSpace(_oauthToken))
+        {
+            _oauthStatus.Text = "✓ 已获取授权令牌（加密保存）";
+            _oauthStatus.ForeColor = Theme.Green;
+        }
+        else
+        {
+            _oauthStatus.Text = "未授权，点击左侧按钮打开浏览器登录";
+            _oauthStatus.ForeColor = Theme.TextSecondary;
+        }
+    }
+
+    private string ProviderGuideText(StorageType type) => type switch
+    {
+        StorageType.Pan123 => "提示：在 123网盘「第三方挂载 → WebDAV」获取专属地址、账号（手机号）与应用密码；非会员可填本地 OpenList / AList 的 WebDAV 地址（如 http://127.0.0.1:5244/dav/123pan）。",
+        StorageType.GuangyaPan => "提示：光鸭网盘暂未开放原生标准 WebDAV，请填写 OpenList / AList / MoviePilot 转发的 WebDAV 地址（如 http://127.0.0.1:5244/dav/光鸭网盘）及对应账号密码。",
+        StorageType.GoogleDrive or StorageType.OneDrive or StorageType.Dropbox or StorageType.PCloud or StorageType.YandexDisk
+            => $"提示：点击「浏览器授权登录」并在官方页面确认授权，令牌会自动回填并经 Windows DPAPI 加密保存。",
+        StorageType.Koofr => "提示：Koofr 请在后台 Preferences → Password 生成应用专用密码填入下方密码框。",
+        StorageType.AliyunOss => "提示：Endpoint 示例 https://oss-cn-hangzhou.aliyuncs.com，填好 Access Key 后会自动列出桶名。",
+        StorageType.TencentCos => "提示：Endpoint 示例 https://cos.ap-shanghai.myqcloud.com，填好 SecretId / SecretKey 后会自动列出桶名。",
+        StorageType.BackblazeB2 => "提示：Access Key 填 B2 的 keyID，Secret Key 填 applicationKey，填好后会自动列出桶名。",
+        _ => "",
+    };
+
     private void UpdateFieldVisibility()
     {
-        var type = (StorageType)_typeBox.SelectedIndex;
+        var type = SelectedType;
         foreach (var (key, _, _, _, types) in FieldDefs)
             if (_rows.TryGetValue(key, out var row)) row.Visible = types.Contains(type);
+
         if (_rows.TryGetValue("Bucket", out var bucketRow))
             bucketRow.Visible = StorageTypeNames.IsObjectStorage(type);
+        if (_rows.TryGetValue("__oauth", out var oauthRow))
+            oauthRow.Visible = StorageTypeNames.IsOAuthBackend(type);
+
+        var guide = ProviderGuideText(type);
+        if (_rows.TryGetValue("__guide", out var guideRow))
+        {
+            _guideLabel.Text = guide;
+            guideRow.Visible = guide.Length > 0;
+        }
+
+        // Dynamic helpful placeholders per provider
+        if (_fields.TryGetValue("Url", out var urlCtrl) && urlCtrl is RoundedTextBox urlTb)
+        {
+            urlTb.Placeholder = type switch
+            {
+                StorageType.Pan123 => "https://webdav-xxx-123pan.cn/webdav 或 http://127.0.0.1:5244/dav/123pan",
+                StorageType.GuangyaPan => "http://127.0.0.1:5244/dav/光鸭网盘",
+                _ => "https://dav.example.com/dav",
+            };
+        }
+        if (_fields.TryGetValue("Endpoint", out var epCtrl) && epCtrl is RoundedTextBox epTb)
+        {
+            epTb.Placeholder = type switch
+            {
+                StorageType.AliyunOss => "https://oss-cn-hangzhou.aliyuncs.com",
+                StorageType.TencentCos => "https://cos.ap-shanghai.myqcloud.com",
+                StorageType.CloudflareR2 => "可留空（根据账号 ID 自动生成）",
+                StorageType.AwsS3 => "可留空（AWS 官方自动根据 Region 路由）",
+                _ => "https://s3.example.com",
+            };
+        }
+
         LayoutContent();
     }
 
@@ -470,7 +687,7 @@ public sealed class EditDriveForm : Form
         {
             Id = _drive.Id,
             Name = string.IsNullOrWhiteSpace(TextOf("Name")) ? "test" : TextOf("Name"),
-            Type = (StorageType)_typeBox.SelectedIndex,
+            Type = SelectedType,
             DriveLetter = letterStr.Length > 0 ? letterStr[..1] : "R",
             AccountId = TextOf("AccountId"),
             Endpoint = TextOf("Endpoint"),
@@ -484,15 +701,64 @@ public sealed class EditDriveForm : Form
             Username = TextOf("Username"),
             Password = TextOf("Password"),
             KeyFile = TextOf("KeyFile"),
+            OAuthToken = _oauthToken,
+            OneDriveDriveId = _oneDriveDriveId,
+            OneDriveDriveType = _oneDriveDriveType,
             RemotePath = TextOf("RemotePath"),
             CacheMaxSize = TextOf("CacheMaxSize"),
+            CacheDir = TextOf("CacheDir"),
             AutoMount = (_fields["AutoMount"] as IosToggle)?.Checked ?? false,
             ReadOnly = (_fields["ReadOnly"] as IosToggle)?.Checked ?? false,
             SkipTlsVerify = (_fields["SkipTlsVerify"] as IosToggle)?.Checked ?? false,
         };
     }
 
-    // ---------- Connection Test (all 5 backends) ----------
+    // ---------- OAuth Browser Authorization ----------
+    private async Task AuthorizeOAuthAsync()
+    {
+        if (_authorizing) return;
+        var type = SelectedType;
+        if (!StorageTypeNames.IsOAuthBackend(type)) return;
+
+        _authorizing = true;
+        _oauthBtn.Enabled = false;
+        _oauthBtn.Text = "等待浏览器完成…";
+        _oauthStatus.Text = "已在浏览器打开登录页，请在浏览器中允许授权…";
+        _oauthStatus.ForeColor = Theme.Primary;
+
+        try
+        {
+            _probeCts?.Cancel();
+            _probeCts?.Dispose();
+            _probeCts = new CancellationTokenSource();
+            var (ok, token, driveId, driveType, msg) = await _manager.AuthorizeOAuthAsync(type, _probeCts.Token);
+            if (IsDisposed) return;
+            if (ok)
+            {
+                _oauthToken = token;
+                if (!string.IsNullOrEmpty(driveId)) _oneDriveDriveId = driveId;
+                if (!string.IsNullOrEmpty(driveType)) _oneDriveDriveType = driveType;
+                UpdateOAuthStatusLabel();
+                SetTestStatus("✓ 浏览器授权成功", isError: false);
+            }
+            else
+            {
+                _oauthStatus.Text = "授权失败：" + msg;
+                _oauthStatus.ForeColor = Theme.Red;
+            }
+        }
+        finally
+        {
+            _authorizing = false;
+            if (!IsDisposed)
+            {
+                _oauthBtn.Enabled = true;
+                _oauthBtn.Text = "浏览器授权登录";
+            }
+        }
+    }
+
+    // ---------- Connection Test (all 18 backends) ----------
     private async Task TestConnectionAsync()
     {
         if (_testingConn) return;
@@ -505,14 +771,14 @@ public sealed class EditDriveForm : Form
             SetTestStatus("请先填写 Access Key 和 Secret Key", isError: true);
             return;
         }
-        if (type == StorageType.CloudflareR2 && string.IsNullOrWhiteSpace(candidate.AccountId) && string.IsNullOrWhiteSpace(candidate.Endpoint))
-        {
-            SetTestStatus("请先填写账号 ID 或 Endpoint", isError: true);
-            return;
-        }
-        if (type == StorageType.WebDav && string.IsNullOrWhiteSpace(candidate.Url))
+        if (StorageTypeNames.IsWebDavFamily(type) && string.IsNullOrWhiteSpace(candidate.Url))
         {
             SetTestStatus("请先填写 WebDAV URL", isError: true);
+            return;
+        }
+        if (StorageTypeNames.IsOAuthBackend(type) && string.IsNullOrWhiteSpace(candidate.OAuthToken))
+        {
+            SetTestStatus("请先点击「浏览器授权登录」", isError: true);
             return;
         }
         if (type is StorageType.Sftp or StorageType.Ftp && string.IsNullOrWhiteSpace(candidate.Host))
@@ -555,7 +821,7 @@ public sealed class EditDriveForm : Form
     // ---------- Bucket Auto-Load ----------
     private bool BucketCredsReady(out string signature)
     {
-        var type = (StorageType)_typeBox.SelectedIndex;
+        var type = SelectedType;
         signature = "";
         if (!StorageTypeNames.IsObjectStorage(type)) return false;
         var account = TextOf("AccountId");
@@ -564,6 +830,7 @@ public sealed class EditDriveForm : Form
         var secret = TextOf("SecretKey");
         if (access.Length == 0 || secret.Length == 0) return false;
         if (type == StorageType.CloudflareR2 && account.Length == 0 && endpoint.Length == 0) return false;
+        if (type is StorageType.AliyunOss or StorageType.TencentCos && endpoint.Length == 0) return false;
         signature = string.Join("|", type, account, endpoint, access, secret);
         return true;
     }
@@ -580,14 +847,11 @@ public sealed class EditDriveForm : Form
     private async Task LoadBucketsAsync(bool manual)
     {
         if (_loadingBuckets) return;
-        var type = (StorageType)_typeBox.SelectedIndex;
+        var type = SelectedType;
         if (!StorageTypeNames.IsObjectStorage(type)) return;
         if (!BucketCredsReady(out var signature))
         {
-            if (manual)
-                SetBucketStatus(type == StorageType.CloudflareR2
-                    ? "先填账号 ID（或 Endpoint）、Access Key 和 Secret Key"
-                    : "先填 Access Key 和 Secret Key", isError: true);
+            if (manual) SetBucketStatus("请先填好密钥与 Endpoint/账号 ID", isError: true);
             return;
         }
         if (!manual && signature == _lastAutoSignature) return;
@@ -662,7 +926,7 @@ public sealed class EditDriveForm : Form
             return false;
         }
 
-        var type = (StorageType)_typeBox.SelectedIndex;
+        var type = SelectedType;
         int port = 0;
         if (type is StorageType.Sftp or StorageType.Ftp)
         {
@@ -690,8 +954,12 @@ public sealed class EditDriveForm : Form
         _drive.Username = TextOf("Username");
         _drive.Password = TextOf("Password");
         _drive.KeyFile = TextOf("KeyFile");
+        _drive.OAuthToken = _oauthToken;
+        _drive.OneDriveDriveId = _oneDriveDriveId;
+        _drive.OneDriveDriveType = _oneDriveDriveType;
         _drive.RemotePath = TextOf("RemotePath");
         _drive.CacheMaxSize = string.IsNullOrWhiteSpace(TextOf("CacheMaxSize")) ? "50G" : TextOf("CacheMaxSize");
+        _drive.CacheDir = TextOf("CacheDir");
         _drive.AutoMount = (_fields["AutoMount"] as IosToggle)?.Checked ?? false;
         _drive.ReadOnly = (_fields["ReadOnly"] as IosToggle)?.Checked ?? false;
         _drive.SkipTlsVerify = (_fields["SkipTlsVerify"] as IosToggle)?.Checked ?? false;

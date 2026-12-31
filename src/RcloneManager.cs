@@ -55,6 +55,7 @@ public sealed class RcloneManager : IDisposable
     private readonly Dictionary<string, DateTime> _mountStarted = new();
     private readonly Dictionary<string, (int Port, string Pass)> _rc = new();
     private readonly Dictionary<string, DriveStats> _stats = new();
+    private readonly HashSet<string> _usedCacheDirs = new(StringComparer.OrdinalIgnoreCase);
     private readonly object _gate = new();
     private int _statsPolling;
 
@@ -271,10 +272,16 @@ public sealed class RcloneManager : IDisposable
             TryDeleteEmptyDir(RuntimeRootDir);
         }
 
-        // 3. Clean managed VFS cache if requested
+        // 3. Clean managed VFS cache directories if requested (only our isolated cache / sundrive-vfs folders!)
         if (cleanCache)
         {
-            if (!TryDeleteDirWithRetry(CacheDir)) allClean = false;
+            List<string> dirs;
+            lock (_gate) dirs = _usedCacheDirs.ToList();
+            dirs.Add(CacheDir);
+            foreach (var dir in dirs.Distinct(StringComparer.OrdinalIgnoreCase))
+            {
+                if (!TryDeleteDirWithRetry(dir)) allClean = false;
+            }
         }
 
         TryDeleteEmptyDir(LocalDataDir);
@@ -301,17 +308,21 @@ public sealed class RcloneManager : IDisposable
         return !Directory.Exists(dir);
     }
 
-    public bool ClearCacheOnly()
+    public bool ClearCacheOnly(string extraCustomRoot = null)
     {
         if (AnyMounted) return false;
-        try
+        bool ok = true;
+        List<string> dirs;
+        lock (_gate) dirs = _usedCacheDirs.ToList();
+        dirs.Add(CacheDir);
+        if (!string.IsNullOrWhiteSpace(extraCustomRoot))
+            dirs.Add(Path.Combine(extraCustomRoot.Trim(), "sundrive-vfs"));
+        foreach (var dir in dirs.Distinct(StringComparer.OrdinalIgnoreCase))
         {
-            if (Directory.Exists(CacheDir))
-                Directory.Delete(CacheDir, recursive: true);
-            TryDeleteEmptyDir(LocalDataDir);
-            return true;
+            if (!TryDeleteDirWithRetry(dir)) ok = false;
         }
-        catch { return false; }
+        TryDeleteEmptyDir(LocalDataDir);
+        return ok;
     }
 
     private static void TryDeleteEmptyDir(string dir)
@@ -494,8 +505,10 @@ public sealed class RcloneManager : IDisposable
 
         int rcPort = FreeLoopbackPort();
         string rcPass = Convert.ToHexString(RandomNumberGenerator.GetBytes(16));
-        Directory.CreateDirectory(CacheDir);
-        var args = Core.BuildMountArgs(drive, RcloneConfPath, rcPort, rcPass, CacheDir);
+        string effectiveCacheDir = Core.ResolveCacheDir(drive, config, LocalDataDir);
+        Directory.CreateDirectory(effectiveCacheDir);
+        lock (_gate) _usedCacheDirs.Add(effectiveCacheDir);
+        var args = Core.BuildMountArgs(drive, RcloneConfPath, rcPort, rcPass, effectiveCacheDir);
         var psi = new ProcessStartInfo
         {
             FileName = rclone,
@@ -804,6 +817,82 @@ public sealed class RcloneManager : IDisposable
         catch
         {
             return false;
+        }
+    }
+
+    /// <summary>Run `rclone authorize <backend>` to launch the user's browser for
+    /// OAuth login (Google Drive, OneDrive, Dropbox, pCloud, Yandex) and return
+    /// the captured OAuth JSON token (+ OneDrive drive_id when applicable).</summary>
+    public async Task<(bool Ok, string TokenJson, string DriveId, string DriveType, string Message)> AuthorizeOAuthAsync(
+        StorageType type, CancellationToken ct = default)
+    {
+        var backend = StorageTypeNames.RcloneAuthBackend(type);
+        if (string.IsNullOrEmpty(backend))
+            return (false, null, null, null, "该存储类型不支持浏览器 OAuth 授权");
+
+        var rclone = FindRclone();
+        if (rclone == null)
+            return (false, null, null, null, "找不到 rclone.exe");
+
+        try
+        {
+            var (exitCode, stdout, stderr) = await RunRcloneOnceAsync(
+                rclone, new[] { "authorize", backend }, timeoutMs: 180000, UseSystemProxy, ct);
+            var token = Core.ParseRcloneAuthToken(stdout + "\n" + stderr);
+            if (exitCode != 0 || string.IsNullOrEmpty(token))
+                return (false, null, null, null, ShortenRcloneError(stderr, stdout, exitCode));
+
+            string driveId = "", driveType = "personal";
+            if (type == StorageType.OneDrive)
+            {
+                (driveId, driveType) = await FetchOneDriveInfoAsync(token, ct);
+            }
+            return (true, token, driveId, driveType, "授权成功");
+        }
+        catch (TimeoutException)
+        {
+            return (false, null, null, null, "授权超时（3 分钟未完成浏览器登录）");
+        }
+        catch (OperationCanceledException)
+        {
+            return (false, null, null, null, "已取消授权");
+        }
+        catch (Exception ex)
+        {
+            return (false, null, null, null, Truncate(ex.Message, 140));
+        }
+    }
+
+    private async Task<(string DriveId, string DriveType)> FetchOneDriveInfoAsync(string tokenJson, CancellationToken ct)
+    {
+        try
+        {
+            using var doc = JsonDocument.Parse(tokenJson);
+            if (!doc.RootElement.TryGetProperty("access_token", out var at)) return ("", "personal");
+            var accessToken = at.GetString();
+            if (string.IsNullOrEmpty(accessToken)) return ("", "personal");
+
+            var handler = new SocketsHttpHandler();
+            if (UseSystemProxy)
+            {
+                var (_, httpsProxy) = GetWindowsSystemProxy();
+                if (!string.IsNullOrEmpty(httpsProxy))
+                    handler.Proxy = new WebProxy(httpsProxy);
+            }
+            using var http = new HttpClient(handler) { Timeout = TimeSpan.FromSeconds(15) };
+            using var req = new HttpRequestMessage(HttpMethod.Get, "https://graph.microsoft.com/v1.0/me/drive");
+            req.Headers.Authorization = new AuthenticationHeaderValue("Bearer", accessToken);
+            using var resp = await http.SendAsync(req, ct);
+            if (!resp.IsSuccessStatusCode) return ("", "personal");
+            var body = await resp.Content.ReadAsStringAsync(ct);
+            using var gdoc = JsonDocument.Parse(body);
+            string id = gdoc.RootElement.TryGetProperty("id", out var idEl) ? idEl.GetString() ?? "" : "";
+            string dt = gdoc.RootElement.TryGetProperty("driveType", out var dtEl) ? dtEl.GetString() ?? "personal" : "personal";
+            return (id, dt);
+        }
+        catch
+        {
+            return ("", "personal");
         }
     }
 
