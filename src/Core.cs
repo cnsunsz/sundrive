@@ -129,6 +129,27 @@ public static class Core
         return sb.ToString();
     }
 
+    /// <summary>Parse `rclone lsd remote:` output into bucket names.
+    /// Lines look like: "          -1 2026-01-01 00:00:00        -1 bucket-name"
+    /// (size, date, time, size, name). Names may contain spaces.</summary>
+    public static List<string> ParseBucketList(string output)
+    {
+        var buckets = new List<string>();
+        if (string.IsNullOrWhiteSpace(output)) return buckets;
+        var rx = new System.Text.RegularExpressions.Regex(
+            @"^\s*-?\d+\s+\d{4}-\d{2}-\d{2}\s+\d{2}:\d{2}:\d{2}(?:\.\d+)?\s+-?\d+\s+(.+?)\s*$");
+        foreach (var line in output.Split('\n'))
+        {
+            var m = rx.Match(line.TrimEnd('\r'));
+            if (m.Success)
+            {
+                var name = m.Groups[1].Value.Trim();
+                if (name.Length > 0 && !buckets.Contains(name)) buckets.Add(name);
+            }
+        }
+        return buckets;
+    }
+
     public static string R2Endpoint(DriveConfig d) =>
         !string.IsNullOrWhiteSpace(d.Endpoint)
             ? d.Endpoint.Trim()
