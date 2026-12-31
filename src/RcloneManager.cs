@@ -35,10 +35,13 @@ public sealed class RcloneManager
     private static readonly HttpClient SharedHttp = new(new SocketsHttpHandler
     {
         PooledConnectionLifetime = TimeSpan.FromMinutes(2),
+        UseProxy = false, // RC API is strictly 127.0.0.1; never route via system proxy
     })
     {
         Timeout = Timeout.InfiniteTimeSpan,
     };
+
+    public bool UseSystemProxy { get; set; } = true;
 
     private readonly Dictionary<string, Process> _processes = new();
     private readonly Dictionary<string, MountState> _states = new();
@@ -132,6 +135,53 @@ public sealed class RcloneManager
         return key32 != null;
     }
 
+    /// <summary>Read active Windows WinINET system proxy (e.g. 127.0.0.1:10808).</summary>
+    public static (string HttpProxy, string HttpsProxy) GetWindowsSystemProxy()
+    {
+        try
+        {
+            using var key = Registry.CurrentUser.OpenSubKey(
+                @"Software\Microsoft\Windows\CurrentVersion\Internet Settings");
+            if (key == null) return (null, null);
+            var enabled = key.GetValue("ProxyEnable");
+            if (enabled == null || Convert.ToInt32(enabled) != 1) return (null, null);
+            var server = key.GetValue("ProxyServer")?.ToString();
+            return Core.ParseWindowsProxy(server);
+        }
+        catch { return (null, null); }
+    }
+
+    private string ApplyProxyEnvironment(ProcessStartInfo psi, bool useSystemProxy)
+    {
+        psi.Environment["NO_PROXY"] = "127.0.0.1,localhost,::1";
+        psi.Environment["no_proxy"] = "127.0.0.1,localhost,::1";
+        if (!useSystemProxy)
+        {
+            psi.Environment.Remove("HTTP_PROXY");
+            psi.Environment.Remove("HTTPS_PROXY");
+            psi.Environment.Remove("http_proxy");
+            psi.Environment.Remove("https_proxy");
+            return null;
+        }
+        // Respect explicit env var if already set; otherwise inherit Windows system proxy
+        if (!string.IsNullOrWhiteSpace(Environment.GetEnvironmentVariable("HTTPS_PROXY")) ||
+            !string.IsNullOrWhiteSpace(Environment.GetEnvironmentVariable("HTTP_PROXY")))
+            return Environment.GetEnvironmentVariable("HTTPS_PROXY") ?? Environment.GetEnvironmentVariable("HTTP_PROXY");
+
+        var (http, https) = GetWindowsSystemProxy();
+        if (!string.IsNullOrEmpty(http))
+        {
+            psi.Environment["HTTP_PROXY"] = http;
+            psi.Environment["http_proxy"] = http;
+        }
+        if (!string.IsNullOrEmpty(https))
+        {
+            psi.Environment["HTTPS_PROXY"] = https;
+            psi.Environment["https_proxy"] = https;
+        }
+        return https ?? http;
+    }
+
     /// <summary>True if the drive letter exists right now. Uses drive
     /// enumeration (fast, never blocks on a hung network drive).</summary>
     public static bool DriveLetterExists(string letter)
@@ -209,6 +259,7 @@ public sealed class RcloneManager
             StandardErrorEncoding = Encoding.UTF8,
         };
         foreach (var a in args) psi.ArgumentList.Add(a);
+        string activeProxy = ApplyProxyEnvironment(psi, config.UseSystemProxy);
 
         var proc = new Process { StartInfo = psi, EnableRaisingEvents = true };
         proc.OutputDataReceived += (_, e) => { if (!string.IsNullOrEmpty(e.Data)) Log?.Invoke($"[{drive.Name}] {e.Data}"); };
@@ -275,7 +326,10 @@ public sealed class RcloneManager
             return true;
         }
 
-        Log?.Invoke($"[{drive.Name}] 正在挂载到 {drive.DriveLetter}: ...");
+        if (!string.IsNullOrEmpty(activeProxy))
+            Log?.Invoke($"[{drive.Name}] 正在挂载到 {drive.DriveLetter}:（网络盘模式，已使用系统代理 {activeProxy}）...");
+        else
+            Log?.Invoke($"[{drive.Name}] 正在挂载到 {drive.DriveLetter}:（网络盘模式）...");
         StateChanged?.Invoke();
         return true;
     }
@@ -518,7 +572,7 @@ public sealed class RcloneManager
 
             var (exitCode, stdout, stderr) = await RunRcloneOnceAsync(rclone,
                 new[] { "lsd", target, "--config", tmpConf, "--contimeout", "10s", "--timeout", "18s", "--retries", "1" },
-                timeoutMs: 20000, ct);
+                timeoutMs: 20000, UseSystemProxy, ct);
 
             if (exitCode != 0)
                 return (false, ShortenRcloneError(stderr, stdout, exitCode), new List<string>());
@@ -544,8 +598,8 @@ public sealed class RcloneManager
         }
     }
 
-    public static async Task<(int ExitCode, string Stdout, string Stderr)> RunRcloneOnceAsync(
-        string rclone, string[] args, int timeoutMs, CancellationToken ct = default)
+    public async Task<(int ExitCode, string Stdout, string Stderr)> RunRcloneOnceAsync(
+        string rclone, string[] args, int timeoutMs, bool useSystemProxy = true, CancellationToken ct = default)
     {
         var psi = new ProcessStartInfo
         {
@@ -558,6 +612,7 @@ public sealed class RcloneManager
             StandardErrorEncoding = Encoding.UTF8,
         };
         foreach (var a in args) psi.ArgumentList.Add(a);
+        ApplyProxyEnvironment(psi, useSystemProxy);
         using var proc = new Process { StartInfo = psi };
         proc.Start();
         var stdoutTask = proc.StandardOutput.ReadToEndAsync();

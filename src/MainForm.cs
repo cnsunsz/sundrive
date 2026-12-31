@@ -13,7 +13,7 @@ namespace SunDrive;
 
 public sealed class MainForm : Form
 {
-    public const string AppVersion = "v0.3.0";
+    public const string AppVersion = "v0.3.1";
     private const int MaxLogLines = 800;
 
     private readonly RcloneManager _manager = new();
@@ -24,6 +24,7 @@ public sealed class MainForm : Form
     // Header
     private readonly HeaderBar _header = new();
     private readonly PillButton _themeBtn = new() { Variant = ButtonVariant.Secondary, IconOnly = true, Glyph = GlyphKind.Moon };
+    private readonly IosToggle _proxyToggle = new() { Text = "系统代理" };
     private readonly IosToggle _autostartToggle = new() { Text = "开机自启" };
 
     // Toolbar
@@ -89,6 +90,7 @@ public sealed class MainForm : Form
         SetStyle(ControlStyles.OptimizedDoubleBuffer | ControlStyles.AllPaintingInWmPaint, true);
 
         LoadConfig();
+        _manager.UseSystemProxy = _config.UseSystemProxy;
         Theme.SetDarkMode(_config.DarkMode);
         _logExpanded = _config.LogExpanded;
         _logExpandAnim = _logExpanded ? 1f : 0f;
@@ -177,8 +179,27 @@ public sealed class MainForm : Form
         _tips.SetToolTip(_themeBtn, "切换浅色 / 深色主题");
 
         _syncingToggle = true;
+        _proxyToggle.Checked = _config.UseSystemProxy;
         _autostartToggle.Checked = _config.StartWithWindows;
         _syncingToggle = false;
+
+        var (_, sysProxy) = RcloneManager.GetWindowsSystemProxy();
+        _tips.SetToolTip(_proxyToggle, string.IsNullOrEmpty(sysProxy)
+            ? "开启后 rclone 会自动继承 Windows 系统代理（当前未检测到系统代理）"
+            : $"开启后 rclone 自动继承系统代理（当前检测到：{sysProxy}），重新挂载生效");
+
+        _proxyToggle.CheckedChanged += (_, _) =>
+        {
+            if (_syncingToggle) return;
+            _config.UseSystemProxy = _proxyToggle.Checked;
+            _manager.UseSystemProxy = _config.UseSystemProxy;
+            SaveConfig();
+            var (_, detected) = RcloneManager.GetWindowsSystemProxy();
+            _toast.ShowToast(_proxyToggle.Checked
+                ? (string.IsNullOrEmpty(detected) ? "已开启跟随系统代理（当前未启用系统代理）" : $"已开启系统代理（{detected}），重新挂载生效")
+                : "已关闭系统代理（将直连云端），重新挂载生效");
+        };
+
         _autostartToggle.CheckedChanged += (_, _) =>
         {
             if (_syncingToggle) return;
@@ -193,6 +214,7 @@ public sealed class MainForm : Form
 
         Controls.Add(_header);
         Controls.Add(_themeBtn);
+        Controls.Add(_proxyToggle);
         Controls.Add(_autostartToggle);
 
         // Toolbar
@@ -288,12 +310,15 @@ public sealed class MainForm : Form
         // 1. Header bar
         int headerH = U(66);
         int toggleW = _autostartToggle.MeasurePreferredWidth();
+        int proxyW = _proxyToggle.MeasurePreferredWidth();
         int toggleH = U(32);
         int themeBtnSz = U(34);
         int rightX = w - pad;
 
         _autostartToggle.SetBounds(rightX - toggleW, U(17), toggleW, toggleH);
         rightX -= toggleW + U(12);
+        _proxyToggle.SetBounds(rightX - proxyW, U(17), proxyW, toggleH);
+        rightX -= proxyW + U(12);
         _themeBtn.SetBounds(rightX - themeBtnSz, U(16), themeBtnSz, themeBtnSz);
         rightX -= themeBtnSz + U(12);
         _header.SetBounds(pad, U(6), Math.Max(U(200), rightX - pad), headerH);

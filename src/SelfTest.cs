@@ -187,11 +187,34 @@ public static class SelfTest
             Core.FormatSpeed(0) == "空闲" &&
             Core.FormatSpeed(2048) == "2 KB/s");
 
-        var darkCfg = new AppConfig { DarkMode = true, LogExpanded = false, Drives = new List<DriveConfig> { r2 } };
+        var darkCfg = new AppConfig { DarkMode = true, LogExpanded = false, UseSystemProxy = false, Drives = new List<DriveConfig> { r2 } };
         var darkJson = Core.SerializeConfig(darkCfg, Protect);
         var darkBack = Core.DeserializeConfig(darkJson, Unprotect);
-        Check("config persists dark mode & log expanded",
-            darkBack.DarkMode && !darkBack.LogExpanded);
+        Check("config persists dark mode, log expanded & proxy",
+            darkBack.DarkMode && !darkBack.LogExpanded && !darkBack.UseSystemProxy);
+
+        // --- v0.3.1 anti-freeze mount flags & Windows proxy parsing ---
+        Check("mount args include network-mode & anti-freeze flags",
+            args.Contains("--network-mode") &&
+            args.Contains("--vfs-fast-fingerprint") &&
+            args.Contains("--vfs-read-chunk-size") &&
+            args.Contains("--no-modtime") &&
+            args.Contains("--no-checksum") &&
+            args.Contains("--timeout"));
+        Check("webdav mount args omit s3-only no-modtime",
+            roArgs.Contains("--network-mode") && !roArgs.Contains("--no-modtime"));
+
+        var p1 = Core.ParseWindowsProxy("127.0.0.1:10808");
+        Check("parse simple host:port proxy",
+            p1.HttpProxy == "http://127.0.0.1:10808" && p1.HttpsProxy == "http://127.0.0.1:10808");
+        var p2 = Core.ParseWindowsProxy("http=127.0.0.1:7890;https=127.0.0.1:7891");
+        Check("parse multi-protocol proxy",
+            p2.HttpProxy == "http://127.0.0.1:7890" && p2.HttpsProxy == "http://127.0.0.1:7891");
+        var p3 = Core.ParseWindowsProxy("socks=127.0.0.1:1080");
+        Check("parse socks proxy",
+            p3.HttpProxy == "socks5://127.0.0.1:1080" && p3.HttpsProxy == "socks5://127.0.0.1:1080");
+        var p4 = Core.ParseWindowsProxy("");
+        Check("parse empty proxy", p4.HttpProxy == null && p4.HttpsProxy == null);
 
         Console.WriteLine($"SunDrive self-test: {_passed} passed, {_failed} failed");
         return _failed == 0 ? 0 : 1;

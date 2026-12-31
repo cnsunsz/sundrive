@@ -210,9 +210,12 @@ public static class Core
     }
 
     // ---------- mount arguments ----------
-    /// <summary>Mount arguments. When rcPort &gt; 0, rclone's local RC API is
-    /// enabled on 127.0.0.1 so SunDrive can ask it to unmount gracefully
-    /// (flushing the VFS write cache) and query live transfer stats.</summary>
+    /// <summary>Mount arguments tuned for Windows + WinFsp responsiveness.
+    /// - --network-mode prevents Windows Explorer from treating cloud storage as a
+    ///   local SSD and blocking UI threads on synchronous metadata/move/thumbnail ops.
+    /// - --vfs-read-chunk-size 16M avoids fetching 128MB just for Explorer previews.
+    /// - --no-modtime / --no-checksum / --vfs-fast-fingerprint eliminate redundant S3 HEADs.
+    /// - Bounded timeouts prevent 5m x 10 retry hangs when R2/S3 drops a packet.</summary>
     public static List<string> BuildMountArgs(DriveConfig d, string rcloneConfPath,
         int rcPort = 0, string rcPass = null)
     {
@@ -222,14 +225,25 @@ public static class Core
             RemoteTarget(d),
             d.DriveLetter.ToUpperInvariant() + ":",
             "--config", rcloneConfPath,
+            "--network-mode",
             "--vfs-cache-mode", "full",
             "--vfs-cache-max-size", string.IsNullOrWhiteSpace(d.CacheMaxSize) ? "50G" : d.CacheMaxSize.Trim(),
             "--vfs-cache-max-age", "24h",
-            "--dir-cache-time", "5m",
-            "--buffer-size", "64M",
+            "--vfs-read-chunk-size", "16M",
+            "--vfs-read-chunk-size-limit", "128M",
+            "--vfs-fast-fingerprint",
+            "--dir-cache-time", "30m",
+            "--attr-timeout", "5s",
+            "--buffer-size", "32M",
             "--transfers", "4",
             "--volname", SanitizeVolumeName(d.Name),
             "--vfs-write-back", "5s",
+            "--file-perms", "0777",
+            "--dir-perms", "0777",
+            "--contimeout", "15s",
+            "--timeout", "45s",
+            "--low-level-retries", "3",
+            "--retries", "2",
         };
         if (rcPort > 0)
         {
@@ -245,9 +259,47 @@ public static class Core
         {
             args.Add("--s3-chunk-size");
             args.Add("64M");
+            args.Add("--no-modtime");
+            args.Add("--no-checksum");
         }
         if (d.ReadOnly) args.Add("--read-only");
         return args;
+    }
+
+    /// <summary>Parse Windows WinINET ProxyServer string into (httpProxy, httpsProxy) URLs
+    /// suitable for Go/rclone HTTP_PROXY and HTTPS_PROXY environment variables.</summary>
+    public static (string HttpProxy, string HttpsProxy) ParseWindowsProxy(string proxyServer)
+    {
+        if (string.IsNullOrWhiteSpace(proxyServer)) return (null, null);
+        var raw = proxyServer.Trim();
+        if (!raw.Contains('='))
+        {
+            var url = NormalizeProxyUrl(raw, "http");
+            return (url, url);
+        }
+
+        string http = null, https = null, socks = null;
+        foreach (var part in raw.Split(';', StringSplitOptions.RemoveEmptyEntries))
+        {
+            var kv = part.Split('=', 2);
+            if (kv.Length != 2) continue;
+            var key = kv[0].Trim().ToLowerInvariant();
+            var val = kv[1].Trim();
+            if (val.Length == 0) continue;
+            if (key == "http") http = NormalizeProxyUrl(val, "http");
+            else if (key == "https") https = NormalizeProxyUrl(val, "http");
+            else if (key == "socks") socks = NormalizeProxyUrl(val, "socks5");
+        }
+        http ??= https ?? socks;
+        https ??= http ?? socks;
+        return (http, https);
+    }
+
+    private static string NormalizeProxyUrl(string hostPort, string defaultScheme)
+    {
+        var s = hostPort.Trim();
+        if (s.Contains("://", StringComparison.Ordinal)) return s;
+        return $"{defaultScheme}://{s}";
     }
 
     // ---------- formatting helpers ----------
@@ -290,6 +342,7 @@ public static class Core
             StartWithWindows = config.StartWithWindows,
             DarkMode = config.DarkMode,
             LogExpanded = config.LogExpanded,
+            UseSystemProxy = config.UseSystemProxy,
         };
         foreach (var d in config.Drives)
         {

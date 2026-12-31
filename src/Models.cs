@@ -127,4 +127,5 @@ public sealed class AppConfig
     public bool StartWithWindows { get; set; }
     public bool DarkMode { get; set; }
     public bool LogExpanded { get; set; } = true;
+    public bool UseSystemProxy { get; set; } = true;
 }
