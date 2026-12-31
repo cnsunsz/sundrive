@@ -9,6 +9,7 @@ using System.Net.Http;
 using System.Net.Http.Headers;
 using System.Net.Sockets;
 using System.Reflection;
+using System.Runtime.InteropServices;
 using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
@@ -21,6 +22,8 @@ namespace SunDrive;
 public enum MountState { Unmounted, Mounting, Mounted, Unmounting, Error }
 
 public readonly record struct DriveStats(double SpeedBytesPerSec, long TotalBytes, int ActiveTransfers, DateTime UpdatedUtc);
+
+public readonly record struct RemoteEntry(string Name, long Size, bool IsDir, DateTime ModTime);
 
 /// <summary>Owns the rclone mount processes, one per drive.
 ///
@@ -75,6 +78,7 @@ public sealed class RcloneManager : IDisposable
     public RcloneManager()
     {
         SweepStaleRuntimeFiles();
+        CleanAllStaleSunDriveMappings();
     }
 
     public MountState StateOf(DriveConfig d)
@@ -311,7 +315,11 @@ public sealed class RcloneManager : IDisposable
 
     public void Dispose()
     {
+        bool hadProcs;
+        lock (_gate) hadProcs = _processes.Count > 0;
         _job.Dispose();
+        if (hadProcs) Thread.Sleep(150);
+        CleanAllStaleSunDriveMappings();
         CleanupRuntime(cleanCache: true);
     }
 
@@ -345,8 +353,10 @@ public sealed class RcloneManager : IDisposable
 
     private string ApplyProxyEnvironment(ProcessStartInfo psi, bool useSystemProxy)
     {
-        psi.Environment["NO_PROXY"] = "127.0.0.1,localhost,::1";
-        psi.Environment["no_proxy"] = "127.0.0.1,localhost,::1";
+        // Always bypass proxy for loopback and private LAN ranges (NAS / MinIO / WebDAV on LAN)
+        const string noProxy = "127.0.0.1,localhost,::1,10.0.0.0/8,172.16.0.0/12,192.168.0.0/16,.local";
+        psi.Environment["NO_PROXY"] = noProxy;
+        psi.Environment["no_proxy"] = noProxy;
         if (!useSystemProxy)
         {
             psi.Environment.Remove("HTTP_PROXY");
@@ -423,8 +433,15 @@ public sealed class RcloneManager : IDisposable
         }
         if (DriveLetterExists(drive.DriveLetter))
         {
-            error = $"盘符 {drive.DriveLetter}: 已被占用，请换一个盘符";
-            return false;
+            // If a previous crashed/killed run left a disconnected red-X SunDrive mapping, clean it automatically
+            if (IsStaleSunDriveMapping(drive.DriveLetter))
+                DetachDriveLetter(drive.DriveLetter);
+
+            if (DriveLetterExists(drive.DriveLetter))
+            {
+                error = $"盘符 {drive.DriveLetter}: 已被占用，请换一个盘符";
+                return false;
+            }
         }
 
         try
@@ -476,6 +493,7 @@ public sealed class RcloneManager : IDisposable
             {
                 Log?.Invoke($"[{drive.Name}] rclone 进程已退出（代码 {SafeExitCode(proc)}），挂载失败或已断开。请查看上方日志。");
                 try { proc.Dispose(); } catch { /* ignore */ }
+                DetachDriveLetter(drive.DriveLetter);
                 StateChanged?.Invoke();
             }
         };
@@ -663,6 +681,8 @@ public sealed class RcloneManager : IDisposable
             {
                 _states[drive.Id] = markError ? MountState.Error : MountState.Unmounted;
                 _stats.Remove(drive.Id);
+                if (IsStaleSunDriveMapping(drive.DriveLetter))
+                    DetachDriveLetter(drive.DriveLetter);
                 StateChanged?.Invoke();
                 return;
             }
@@ -682,12 +702,13 @@ public sealed class RcloneManager : IDisposable
                 bool graceful = false;
                 if (rc.Port > 0)
                 {
+                    // For CLI `rclone mount --rc`, `/core/quit` triggers clean VFS flush +
+                    // WinFsp unmount; try `/mount/unmount` first, and ALWAYS fall back to `/core/quit`.
                     graceful = await TryRcPostAsync(drive, rc.Port, rc.Pass, "/mount/unmount",
                         $"{{\"mountPoint\":\"{drive.DriveLetter}:\"}}");
-                    if (graceful && !await WaitExitAsync(proc, 4000) && !proc.HasExited)
+                    if (!graceful || (!await WaitExitAsync(proc, 2500) && !proc.HasExited))
                     {
-                        // Some rclone versions keep RC alive briefly; ask RC to quit cleanly.
-                        await TryRcPostAsync(drive, rc.Port, rc.Pass, "/core/quit", "{}");
+                        graceful = await TryRcPostAsync(drive, rc.Port, rc.Pass, "/core/quit", "{}") || graceful;
                     }
                 }
 
@@ -712,6 +733,8 @@ public sealed class RcloneManager : IDisposable
         finally
         {
             try { proc.Dispose(); } catch { /* ignore */ }
+            // Ensure Windows MPR/Explorer removes any lingering network drive mapping (red-X ghost)
+            DetachDriveLetter(drive.DriveLetter);
         }
 
         lock (_gate)
@@ -768,9 +791,15 @@ public sealed class RcloneManager : IDisposable
                 ? $"{probe.RemoteName}:"
                 : Core.RemoteTarget(probe);
 
+            var cmdArgs = new List<string>
+            {
+                "lsd", target, "--config", tmpConf,
+                "--contimeout", "10s", "--timeout", "18s", "--retries", "1",
+            };
+            if (probe.SkipTlsVerify) cmdArgs.Add("--no-check-certificate");
+
             var (exitCode, stdout, stderr) = await RunRcloneOnceAsync(rclone,
-                new[] { "lsd", target, "--config", tmpConf, "--contimeout", "10s", "--timeout", "18s", "--retries", "1" },
-                timeoutMs: 20000, UseSystemProxy, ct);
+                cmdArgs.ToArray(), timeoutMs: 20000, UseSystemProxy, ct);
 
             if (exitCode != 0)
                 return (false, ShortenRcloneError(stderr, stdout, exitCode), new List<string>());
@@ -794,6 +823,203 @@ public sealed class RcloneManager : IDisposable
         {
             try { if (File.Exists(tmpConf)) File.Delete(tmpConf); } catch { /* ignore */ }
         }
+    }
+
+    /// <summary>Ask a mounted rclone instance (via local RC) to refresh its VFS
+    /// directory cache so Windows Explorer immediately reflects cloud-side changes.</summary>
+    public async Task RefreshVfsCacheAsync(DriveConfig drive)
+    {
+        if (drive == null) return;
+        (int Port, string Pass) rc;
+        lock (_gate)
+        {
+            if (!_states.TryGetValue(drive.Id, out var st) || st != MountState.Mounted) return;
+            if (!_rc.TryGetValue(drive.Id, out rc) || rc.Port <= 0) return;
+        }
+        await TryRcPostAsync(drive, rc.Port, rc.Pass, "/vfs/refresh", "{\"recursive\":\"true\"}");
+    }
+
+    /// <summary>List entries in a remote directory using `rclone lsjson`.</summary>
+    public async Task<(bool Ok, string Error, List<RemoteEntry> Entries)> ListRemoteEntriesAsync(
+        DriveConfig drive, string relDir, CancellationToken ct = default)
+    {
+        var rclone = FindRclone();
+        if (rclone == null) return (false, "找不到 rclone.exe", new List<RemoteEntry>());
+
+        var tmpConf = WriteTempDriveConf(drive);
+        try
+        {
+            var target = Core.JoinRemoteTarget(drive, relDir);
+            var args = new List<string>
+            {
+                "lsjson", target, "--config", tmpConf,
+                "--contimeout", "12s", "--timeout", "25s", "--retries", "1",
+            };
+            if (StorageTypeNames.IsObjectStorage(drive.Type)) args.Add("--no-modtime");
+            if (drive.SkipTlsVerify) args.Add("--no-check-certificate");
+
+            var (exitCode, stdout, stderr) = await RunRcloneOnceAsync(rclone, args.ToArray(), 30000, UseSystemProxy, ct);
+            if (exitCode != 0)
+                return (false, ShortenRcloneError(stderr, stdout, exitCode), new List<RemoteEntry>());
+
+            var entries = new List<RemoteEntry>();
+            if (!string.IsNullOrWhiteSpace(stdout))
+            {
+                using var doc = JsonDocument.Parse(stdout);
+                if (doc.RootElement.ValueKind == JsonValueKind.Array)
+                {
+                    foreach (var el in doc.RootElement.EnumerateArray())
+                    {
+                        string name = el.TryGetProperty("Name", out var n) ? n.GetString() ?? "" : "";
+                        if (name.Length == 0) continue;
+                        long size = el.TryGetProperty("Size", out var s) && s.TryGetInt64(out var sv) ? sv : 0;
+                        bool isDir = el.TryGetProperty("IsDir", out var d) && d.ValueKind == JsonValueKind.True;
+                        DateTime mt = el.TryGetProperty("ModTime", out var m) && m.TryGetDateTime(out var mv) ? mv.ToLocalTime() : DateTime.MinValue;
+                        entries.Add(new RemoteEntry(name, size, isDir, mt));
+                    }
+                }
+            }
+            entries.Sort((a, b) =>
+            {
+                int dc = b.IsDir.CompareTo(a.IsDir);
+                return dc != 0 ? dc : StringComparer.OrdinalIgnoreCase.Compare(a.Name, b.Name);
+            });
+            return (true, null, entries);
+        }
+        catch (Exception ex)
+        {
+            return (false, Truncate(ex.Message, 140), new List<RemoteEntry>());
+        }
+        finally
+        {
+            try { if (File.Exists(tmpConf)) File.Delete(tmpConf); } catch { /* ignore */ }
+        }
+    }
+
+    /// <summary>Execute a pure server-side move (`moveto`) or copy (`copyto`) directly
+    /// on the remote backend (zero local bandwidth), streaming progress lines and
+    /// refreshing the mounted VFS cache upon completion.</summary>
+    public async Task<(bool Ok, string Message)> ServerSideTransferAsync(
+        DriveConfig drive, bool isMove, string srcRelPath, string dstRelPath,
+        Action<string> onProgress = null, CancellationToken ct = default)
+    {
+        var rclone = FindRclone();
+        if (rclone == null) return (false, "找不到 rclone.exe");
+
+        var tmpConf = WriteTempDriveConf(drive);
+        try
+        {
+            var args = Core.BuildServerSideOpArgs(drive, isMove, srcRelPath, dstRelPath, tmpConf);
+            var (exitCode, stderr) = await RunRcloneStreamingAsync(rclone, args, onProgress, ct);
+            if (exitCode != 0)
+                return (false, ShortenRcloneError(stderr, "", exitCode));
+
+            await RefreshVfsCacheAsync(drive);
+            Log?.Invoke($"[{drive.Name}] 云端{(isMove ? "移动" : "复制")}完成：{srcRelPath} -> {dstRelPath}");
+            return (true, "完成");
+        }
+        catch (OperationCanceledException)
+        {
+            return (false, "操作已取消");
+        }
+        catch (Exception ex)
+        {
+            return (false, Truncate(ex.Message, 140));
+        }
+        finally
+        {
+            try { if (File.Exists(tmpConf)) File.Delete(tmpConf); } catch { /* ignore */ }
+        }
+    }
+
+    public async Task<(bool Ok, string Message)> MakeRemoteDirAsync(
+        DriveConfig drive, string relPath, CancellationToken ct = default)
+    {
+        var rclone = FindRclone();
+        if (rclone == null) return (false, "找不到 rclone.exe");
+        var tmpConf = WriteTempDriveConf(drive);
+        try
+        {
+            var args = new List<string> { "mkdir", Core.JoinRemoteTarget(drive, relPath), "--config", tmpConf, "--contimeout", "12s", "--timeout", "20s" };
+            if (drive.SkipTlsVerify) args.Add("--no-check-certificate");
+            var (exitCode, stdout, stderr) = await RunRcloneOnceAsync(rclone, args.ToArray(), 25000, UseSystemProxy, ct);
+            if (exitCode != 0) return (false, ShortenRcloneError(stderr, stdout, exitCode));
+            await RefreshVfsCacheAsync(drive);
+            return (true, "目录已创建");
+        }
+        catch (Exception ex) { return (false, Truncate(ex.Message, 140)); }
+        finally { try { if (File.Exists(tmpConf)) File.Delete(tmpConf); } catch { /* ignore */ } }
+    }
+
+    public async Task<(bool Ok, string Message)> DeleteRemoteEntryAsync(
+        DriveConfig drive, string relPath, bool isDir, CancellationToken ct = default)
+    {
+        var rclone = FindRclone();
+        if (rclone == null) return (false, "找不到 rclone.exe");
+        var tmpConf = WriteTempDriveConf(drive);
+        try
+        {
+            var cmd = isDir ? "purge" : "deletefile";
+            var args = new List<string> { cmd, Core.JoinRemoteTarget(drive, relPath), "--config", tmpConf, "--contimeout", "12s", "--timeout", "45s" };
+            if (drive.SkipTlsVerify) args.Add("--no-check-certificate");
+            var (exitCode, stdout, stderr) = await RunRcloneOnceAsync(rclone, args.ToArray(), 60000, UseSystemProxy, ct);
+            if (exitCode != 0) return (false, ShortenRcloneError(stderr, stdout, exitCode));
+            await RefreshVfsCacheAsync(drive);
+            Log?.Invoke($"[{drive.Name}] 云端删除完成：{relPath}");
+            return (true, "已删除");
+        }
+        catch (Exception ex) { return (false, Truncate(ex.Message, 140)); }
+        finally { try { if (File.Exists(tmpConf)) File.Delete(tmpConf); } catch { /* ignore */ } }
+    }
+
+    private string WriteTempDriveConf(DriveConfig drive)
+    {
+        Directory.CreateDirectory(AppDataDir);
+        var tmpConf = Path.Combine(AppDataDir, $".probe-{Guid.NewGuid():N}.conf");
+        File.WriteAllText(tmpConf, Core.BuildRcloneConf(new[] { drive }), new UTF8Encoding(false));
+        return tmpConf;
+    }
+
+    private async Task<(int ExitCode, string Stderr)> RunRcloneStreamingAsync(
+        string rclone, List<string> args, Action<string> onProgress, CancellationToken ct)
+    {
+        var psi = new ProcessStartInfo
+        {
+            FileName = rclone,
+            UseShellExecute = false,
+            CreateNoWindow = true,
+            RedirectStandardOutput = true,
+            RedirectStandardError = true,
+            StandardOutputEncoding = Encoding.UTF8,
+            StandardErrorEncoding = Encoding.UTF8,
+        };
+        foreach (var a in args) psi.ArgumentList.Add(a);
+        ApplyProxyEnvironment(psi, UseSystemProxy);
+
+        var errBuf = new StringBuilder();
+        using var proc = new Process { StartInfo = psi };
+        proc.OutputDataReceived += (_, e) => { if (!string.IsNullOrWhiteSpace(e.Data)) onProgress?.Invoke(e.Data.Trim()); };
+        proc.ErrorDataReceived += (_, e) =>
+        {
+            if (string.IsNullOrWhiteSpace(e.Data)) return;
+            var line = e.Data.Trim();
+            if (errBuf.Length < 4096) errBuf.AppendLine(line);
+            onProgress?.Invoke(line);
+        };
+        proc.Start();
+        _job.Assign(proc);
+        proc.BeginOutputReadLine();
+        proc.BeginErrorReadLine();
+        try
+        {
+            await proc.WaitForExitAsync(ct);
+        }
+        catch (OperationCanceledException)
+        {
+            try { proc.Kill(entireProcessTree: true); } catch { /* ignore */ }
+            throw;
+        }
+        return (proc.ExitCode, errBuf.ToString());
     }
 
     public async Task<(int ExitCode, string Stdout, string Stderr)> RunRcloneOnceAsync(
@@ -883,5 +1109,68 @@ public sealed class RcloneManager : IDisposable
     private static string SafeExitCode(Process p)
     {
         try { return p.ExitCode.ToString(); } catch { return "?"; }
+    }
+
+    // ---------- Win32 Network Drive Ghost Cleanup ----------
+    private const uint CONNECT_UPDATE_PROFILE = 0x00000001;
+    private const uint DDD_REMOVE_DEFINITION = 0x00000002;
+    private const int SHCNE_DRIVEREMOVED = 0x00000080;
+    private const uint SHCNF_PATHW = 0x0005;
+
+    [DllImport("mpr.dll", CharSet = CharSet.Unicode)]
+    private static extern int WNetCancelConnection2W(string lpName, uint dwFlags, bool fForce);
+
+    [DllImport("mpr.dll", CharSet = CharSet.Unicode)]
+    private static extern int WNetGetConnectionW(string lpLocalName, StringBuilder lpRemoteName, ref int lpnLength);
+
+    [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+    private static extern bool DefineDosDeviceW(uint dwFlags, string lpDeviceName, string lpTargetPath);
+
+    [DllImport("shell32.dll", CharSet = CharSet.Unicode)]
+    private static extern void SHChangeNotify(int wEventId, uint uFlags, string dwItem1, IntPtr dwItem2);
+
+    /// <summary>True if the drive letter is a disconnected SunDrive/WinFsp network mapping.</summary>
+    public static bool IsStaleSunDriveMapping(string letter)
+    {
+        if (string.IsNullOrWhiteSpace(letter)) return false;
+        try
+        {
+            var sb = new StringBuilder(512);
+            int len = sb.Capacity;
+            int rc = WNetGetConnectionW(letter.ToUpperInvariant() + ":", sb, ref len);
+            // 0 = connected, 1201 = ERROR_CONNECTION_UNAVAIL (disconnected red-X)
+            if (rc is 0 or 1201)
+            {
+                var remote = sb.ToString();
+                if (remote.Contains("SunDrive-", StringComparison.OrdinalIgnoreCase))
+                {
+                    return !Directory.Exists(letter + ":\\");
+                }
+            }
+        }
+        catch { /* ignore */ }
+        return false;
+    }
+
+    /// <summary>Force-remove any lingering WinFsp/MPR network drive mapping and notify
+    /// Windows Explorer immediately so no red-X ghost drive remains in This PC.</summary>
+    public static void DetachDriveLetter(string letter)
+    {
+        if (string.IsNullOrWhiteSpace(letter)) return;
+        string dev = letter.Trim().ToUpperInvariant() + ":";
+        try { WNetCancelConnection2W(dev, CONNECT_UPDATE_PROFILE, fForce: true); } catch { /* ignore */ }
+        try { DefineDosDeviceW(DDD_REMOVE_DEFINITION, dev, null); } catch { /* ignore */ }
+        try { SHChangeNotify(SHCNE_DRIVEREMOVED, SHCNF_PATHW, dev + "\\", IntPtr.Zero); } catch { /* ignore */ }
+    }
+
+    /// <summary>Clean any stale red-X SunDrive network drive mappings left by prior crashes.</summary>
+    public static void CleanAllStaleSunDriveMappings()
+    {
+        for (char c = 'C'; c <= 'Z'; c++)
+        {
+            var letter = c.ToString();
+            if (IsStaleSunDriveMapping(letter))
+                DetachDriveLetter(letter);
+        }
     }
 }

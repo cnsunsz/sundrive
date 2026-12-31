@@ -53,6 +53,7 @@ public sealed class DriveConfig
     public string RemotePath { get; set; } = "";      // sub-directory inside bucket / server root
     public bool AutoMount { get; set; }
     public bool ReadOnly { get; set; }
+    public bool SkipTlsVerify { get; set; }
     public string CacheMaxSize { get; set; } = "50G";
 
     // R2 / S3

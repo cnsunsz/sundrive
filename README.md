@@ -25,6 +25,7 @@
 - v0.3.0：全新浅色 / 深色双主题（Win11 DWM 原生深色标题栏与滚动条）、60fps 轻量动画与全矢量图标；彻底修复高 DPI 截断、缩放重影与 GDI 字体泄漏；修复 rclone 进程竞态与 UTF-8 乱码；新增全后端一键测试连接、RC 实时传输速率与累计流量显示、可折叠日志抽屉与托盘唤醒
 - v0.3.1：针对 Windows + R2/S3 移动文件卡死进行挂载参数全面调优（`--network-mode` 网络盘模式、`--no-modtime`/`--no-checksum`/`--vfs-fast-fingerprint`、16M 读块与合理超时重试），并新增「系统代理」开关自动继承 Windows 系统代理
 - v0.4.0：真正单文件版（内置压缩 `rclone.exe`，只需一个 `SunDrive.exe` 即可运行）；全链路零残留设计（Win32 Job Object 内核级防僵尸进程、退出自动优雅卸载并清理内置解压文件、临时 `rclone.conf` 与本地 VFS 缓存）
+- v0.4.1：内置「云端直移 / 复制」文件整理器（直接调用服务端 API 移动、复制、重命名与建目录，0 本地流量并自动刷新挂载盘）；全面修复 R2/S3 `acl = private` 导致的移动异常、SFTP 绝对路径与带密码私钥、WebDAV 局域网直连免代理与 Nextcloud 识别、FTP 并发断连（421）及自签证书忽略开关；修复卸载/删除存储后资源管理器残留红叉幽灵网络盘符问题（`/core/quit` 优雅退出 + `WNetCancelConnection2` + `SHChangeNotify` 即时清理）
 
 <!-- 截图占位：docs/screenshot.png -->
 

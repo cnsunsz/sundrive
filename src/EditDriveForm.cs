@@ -198,14 +198,17 @@ public sealed class EditDriveForm : Form
 
         // ---- Options Group ----
         var options = MakeSection("挂载选项");
-        AddRow(options, null, "远程子目录（可空）", TextBoxFor("RemotePath", drive.RemotePath, "例如 photos/2026"));
+        AddRow(options, null, "远程子目录（可空）", TextBoxFor("RemotePath", drive.RemotePath, "例如 photos/2026（SFTP 以 / 开头为绝对路径）"));
         AddRow(options, null, "本地缓存上限", TextBoxFor("CacheMaxSize", drive.CacheMaxSize, "50G / 500M / off"));
         var autoMount = new IosToggle { Text = "开机自动挂载该存储", Checked = drive.AutoMount };
         var readOnly = new IosToggle { Text = "只读挂载（默认完整可读写）", Checked = drive.ReadOnly };
+        var skipTls = new IosToggle { Text = "忽略 HTTPS/TLS 证书错误（自签 NAS/MinIO 证书）", Checked = drive.SkipTlsVerify };
         _fields["AutoMount"] = autoMount;
         _fields["ReadOnly"] = readOnly;
+        _fields["SkipTlsVerify"] = skipTls;
         AddRow(options, null, "", autoMount);
         AddRow(options, null, "", readOnly);
+        AddRow(options, null, "", skipTls);
 
         // ---- Footer Buttons ----
         _testBtn = new PillButton { Text = "测试连接", Variant = ButtonVariant.Secondary, Glyph = GlyphKind.Plug };
@@ -484,6 +487,7 @@ public sealed class EditDriveForm : Form
             CacheMaxSize = TextOf("CacheMaxSize"),
             AutoMount = (_fields["AutoMount"] as IosToggle)?.Checked ?? false,
             ReadOnly = (_fields["ReadOnly"] as IosToggle)?.Checked ?? false,
+            SkipTlsVerify = (_fields["SkipTlsVerify"] as IosToggle)?.Checked ?? false,
         };
     }
 
@@ -689,6 +693,7 @@ public sealed class EditDriveForm : Form
         _drive.CacheMaxSize = string.IsNullOrWhiteSpace(TextOf("CacheMaxSize")) ? "50G" : TextOf("CacheMaxSize");
         _drive.AutoMount = (_fields["AutoMount"] as IosToggle)?.Checked ?? false;
         _drive.ReadOnly = (_fields["ReadOnly"] as IosToggle)?.Checked ?? false;
+        _drive.SkipTlsVerify = (_fields["SkipTlsVerify"] as IosToggle)?.Checked ?? false;
 
         var errors = _drive.Validate().ToList();
         if (_usedLetters.Contains(_drive.DriveLetter) &&

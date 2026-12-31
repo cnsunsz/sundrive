@@ -222,6 +222,41 @@ public static class SelfTest
             cachedArgs.Contains("--cache-dir") &&
             cachedArgs[cachedArgs.IndexOf("--cache-dir") + 1] == @"C:\cache\sundrive");
 
+        // --- v0.4.1 R2 ACL fix & server-side move/copy ---
+        var r2ConfOnly = Core.BuildRcloneConf(new[] { r2 });
+        Check("r2 conf omits unsupported acl header", !r2ConfOnly.Contains("acl ="));
+        Check("join remote target normalizes paths",
+            Core.JoinRemoteTarget(r2, @"\foo\bar\..\baz\") == $"{r2.RemoteName}:my-bucket/videos/2026/foo/baz" &&
+            Core.JoinRemoteTarget(dav, "docs/a.txt") == $"{dav.RemoteName}:docs/a.txt");
+        var ssMove = Core.BuildServerSideOpArgs(r2, isMove: true, "a/1.mp4", "b/1.mp4", "conf");
+        Check("server-side moveto args",
+            ssMove[0] == "moveto" &&
+            ssMove[1] == $"{r2.RemoteName}:my-bucket/videos/2026/a/1.mp4" &&
+            ssMove[2] == $"{r2.RemoteName}:my-bucket/videos/2026/b/1.mp4" &&
+            ssMove.Contains("--no-modtime") && ssMove.Contains("--no-checksum"));
+        var ssCopy = Core.BuildServerSideOpArgs(dav, isMove: false, "x", "y", "conf");
+        Check("server-side copyto args", ssCopy[0] == "copyto" && !ssCopy.Contains("--no-modtime"));
+
+        // --- v0.4.1 other backends (S3 / WebDAV / SFTP / FTP) ---
+        var s3ConfOnly = Core.BuildRcloneConf(new[] { s3 });
+        Check("s3 conf omits acl and sets no_check_bucket",
+            !s3ConfOnly.Contains("acl =") && s3ConfOnly.Contains("no_check_bucket = true"));
+        var davConfOnly = Core.BuildRcloneConf(new[] { dav });
+        Check("webdav detects nextcloud vendor", davConfOnly.Contains("vendor = nextcloud"));
+        var sftpAbs = sftp.Clone(); sftpAbs.RemotePath = "/data/backups/"; sftpAbs.Password = "keypass";
+        Check("sftp preserves leading slash for absolute path",
+            Core.RemoteTarget(sftpAbs) == $"{sftpAbs.RemoteName}:/data/backups", Core.RemoteTarget(sftpAbs));
+        var sftpConfOnly = Core.BuildRcloneConf(new[] { sftpAbs });
+        Check("sftp supports key_file_pass when both key and pass provided",
+            sftpConfOnly.Contains("key_file =") && sftpConfOnly.Contains("key_file_pass ="));
+        var ftpTls = ftp.Clone(); ftpTls.SkipTlsVerify = true;
+        var ftpConfOnly = Core.BuildRcloneConf(new[] { ftpTls });
+        Check("ftp limits concurrency and supports skip tls",
+            ftpConfOnly.Contains("concurrency = 2") && ftpConfOnly.Contains("no_check_certificate = true"));
+        var tlsArgs = Core.BuildMountArgs(ftpTls, "conf");
+        Check("mount args include --no-check-certificate when SkipTlsVerify is true",
+            tlsArgs.Contains("--no-check-certificate"));
+
         Console.WriteLine($"SunDrive self-test: {_passed} passed, {_failed} failed");
         return _failed == 0 ? 0 : 1;
     }

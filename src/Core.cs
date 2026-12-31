@@ -116,7 +116,6 @@ public static class Core
                     sb.AppendLine($"access_key_id = {CleanIni(d.AccessKey)}");
                     sb.AppendLine($"secret_access_key = {CleanIni(d.SecretKey)}");
                     sb.AppendLine($"endpoint = {CleanIni(R2Endpoint(d))}");
-                    sb.AppendLine("acl = private");
                     sb.AppendLine("no_check_bucket = true");
                     break;
                 case StorageType.S3Compatible:
@@ -127,12 +126,13 @@ public static class Core
                     sb.AppendLine($"secret_access_key = {CleanIni(d.SecretKey)}");
                     if (!string.IsNullOrWhiteSpace(d.Endpoint)) sb.AppendLine($"endpoint = {CleanIni(d.Endpoint)}");
                     if (!string.IsNullOrWhiteSpace(d.Region)) sb.AppendLine($"region = {CleanIni(d.Region)}");
-                    sb.AppendLine("acl = private");
+                    sb.AppendLine("no_check_bucket = true");
                     break;
                 case StorageType.WebDav:
                     sb.AppendLine("type = webdav");
-                    sb.AppendLine($"url = {CleanIni(d.Url)}");
-                    sb.AppendLine("vendor = other");
+                    var davUrl = CleanIni(d.Url);
+                    sb.AppendLine($"url = {davUrl}");
+                    sb.AppendLine($"vendor = {DetectWebDavVendor(davUrl)}");
                     if (!string.IsNullOrWhiteSpace(d.Username)) sb.AppendLine($"user = {CleanIni(d.Username)}");
                     if (!string.IsNullOrEmpty(d.Password)) sb.AppendLine($"pass = {Obscure(d.Password)}");
                     break;
@@ -141,8 +141,17 @@ public static class Core
                     sb.AppendLine($"host = {CleanIni(d.Host)}");
                     if (d.Port > 0) sb.AppendLine($"port = {d.Port}");
                     sb.AppendLine($"user = {CleanIni(d.Username)}");
-                    if (!string.IsNullOrWhiteSpace(d.KeyFile)) sb.AppendLine($"key_file = {CleanIni(d.KeyFile)}");
-                    else if (!string.IsNullOrEmpty(d.Password)) sb.AppendLine($"pass = {Obscure(d.Password)}");
+                    if (!string.IsNullOrWhiteSpace(d.KeyFile))
+                    {
+                        sb.AppendLine($"key_file = {CleanIni(d.KeyFile)}");
+                        if (!string.IsNullOrEmpty(d.Password))
+                            sb.AppendLine($"key_file_pass = {Obscure(d.Password)}");
+                    }
+                    else if (!string.IsNullOrEmpty(d.Password))
+                    {
+                        sb.AppendLine($"pass = {Obscure(d.Password)}");
+                    }
+                    sb.AppendLine("idle_timeout = 1m");
                     break;
                 case StorageType.Ftp:
                     sb.AppendLine("type = ftp");
@@ -150,6 +159,9 @@ public static class Core
                     if (d.Port > 0) sb.AppendLine($"port = {d.Port}");
                     sb.AppendLine($"user = {CleanIni(d.Username)}");
                     if (!string.IsNullOrEmpty(d.Password)) sb.AppendLine($"pass = {Obscure(d.Password)}");
+                    sb.AppendLine("concurrency = 2");
+                    sb.AppendLine("idle_timeout = 1m");
+                    if (d.SkipTlsVerify) sb.AppendLine("no_check_certificate = true");
                     break;
             }
         }
@@ -180,17 +192,98 @@ public static class Core
             ? CleanIni(d.Endpoint)
             : $"https://{CleanIni(d.AccountId)}.r2.cloudflarestorage.com";
 
-    /// <summary>rclone remote path, e.g. sundrive_ab12:bucket/sub/dir</summary>
+    private static string DetectWebDavVendor(string url)
+    {
+        if (string.IsNullOrEmpty(url)) return "other";
+        if (url.Contains("nextcloud", StringComparison.OrdinalIgnoreCase) ||
+            url.Contains("/remote.php/dav", StringComparison.OrdinalIgnoreCase))
+            return "nextcloud";
+        if (url.Contains("owncloud", StringComparison.OrdinalIgnoreCase))
+            return "owncloud";
+        return "other";
+    }
+
+    /// <summary>rclone remote path, e.g. sundrive_ab12:bucket/sub/dir.
+    /// For SFTP, a leading '/' is preserved so absolute server paths like /data/backups work.</summary>
     public static string RemoteTarget(DriveConfig d)
     {
-        var path = (d.RemotePath ?? "").Trim().Replace('\\', '/').Trim('/');
+        var raw = (d.RemotePath ?? "").Trim().Replace('\\', '/');
         if (StorageTypeNames.IsObjectStorage(d.Type))
         {
+            var path = raw.Trim('/');
             var bucket = CleanIni(d.Bucket);
             var target = $"{d.RemoteName}:{bucket}";
             return path.Length > 0 ? $"{target}/{path}" : target;
         }
-        return path.Length > 0 ? $"{d.RemoteName}:{path}" : $"{d.RemoteName}:";
+        if (d.Type == StorageType.Sftp && raw.StartsWith("/", StringComparison.Ordinal))
+        {
+            var trimmed = "/" + raw.Trim('/');
+            return trimmed == "/" ? $"{d.RemoteName}:/" : $"{d.RemoteName}:{trimmed}";
+        }
+        var rel = raw.Trim('/');
+        return rel.Length > 0 ? $"{d.RemoteName}:{rel}" : $"{d.RemoteName}:";
+    }
+
+    /// <summary>Join a drive's RemoteTarget with a relative sub-path safely.</summary>
+    public static string JoinRemoteTarget(DriveConfig d, string relPath)
+    {
+        var baseTarget = RemoteTarget(d);
+        var rel = NormalizeRelPath(relPath);
+        if (rel.Length == 0) return baseTarget;
+        return baseTarget.EndsWith(":", StringComparison.Ordinal)
+            ? baseTarget + rel
+            : baseTarget + "/" + rel;
+    }
+
+    public static string NormalizeRelPath(string relPath)
+    {
+        if (string.IsNullOrWhiteSpace(relPath)) return "";
+        var parts = relPath.Replace('\\', '/').Split('/', StringSplitOptions.RemoveEmptyEntries);
+        var clean = new List<string>(parts.Length);
+        foreach (var p in parts)
+        {
+            var seg = p.Trim();
+            if (seg.Length == 0 || seg == ".") continue;
+            if (seg == "..")
+            {
+                if (clean.Count > 0) clean.RemoveAt(clean.Count - 1);
+                continue;
+            }
+            clean.Add(seg);
+        }
+        return string.Join("/", clean);
+    }
+
+    /// <summary>Build rclone arguments for pure server-side move/copy (moveto/copyto)
+    /// that bypasses WinFsp/Explorer and transfers zero bytes through the local PC.</summary>
+    public static List<string> BuildServerSideOpArgs(
+        DriveConfig d, bool isMove, string srcRelPath, string dstRelPath, string rcloneConfPath)
+    {
+        var args = new List<string>
+        {
+            isMove ? "moveto" : "copyto",
+            JoinRemoteTarget(d, srcRelPath),
+            JoinRemoteTarget(d, dstRelPath),
+            "--config", rcloneConfPath,
+            "--transfers", "8",
+            "--checkers", "16",
+            "--contimeout", "15s",
+            "--timeout", "60s",
+            "--low-level-retries", "3",
+            "--retries", "2",
+            "--stats", "1s",
+            "--stats-one-line",
+            "--stats-log-level", "NOTICE",
+        };
+        if (StorageTypeNames.IsObjectStorage(d.Type))
+        {
+            args.Add("--s3-chunk-size");
+            args.Add("64M");
+            args.Add("--no-modtime");
+            args.Add("--no-checksum");
+        }
+        if (d.SkipTlsVerify) args.Add("--no-check-certificate");
+        return args;
     }
 
     /// <summary>Human-readable endpoint/target summary for display in the UI.</summary>
@@ -268,6 +361,7 @@ public static class Core
             args.Add("--no-checksum");
         }
         if (d.ReadOnly) args.Add("--read-only");
+        if (d.SkipTlsVerify) args.Add("--no-check-certificate");
         return args;
     }
 

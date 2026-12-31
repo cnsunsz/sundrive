@@ -13,7 +13,7 @@ namespace SunDrive;
 
 public sealed class MainForm : Form
 {
-    public const string AppVersion = "v0.4.0";
+    public const string AppVersion = "v0.4.1";
     private const int MaxLogLines = 800;
 
     private readonly RcloneManager _manager = new();
@@ -45,7 +45,8 @@ public sealed class MainForm : Form
     private readonly DetailDashboard _detailCanvas = new();
     private readonly PillButton _mountBtn = new() { Text = "挂载", Variant = ButtonVariant.Primary, Glyph = GlyphKind.Play };
     private readonly PillButton _unmountBtn = new() { Text = "卸载", Variant = ButtonVariant.Secondary, Glyph = GlyphKind.Stop };
-    private readonly PillButton _openBtn = new() { Text = "打开资源管理器", Variant = ButtonVariant.Secondary, Glyph = GlyphKind.Folder };
+    private readonly PillButton _openBtn = new() { Text = "资源管理器", Variant = ButtonVariant.Secondary, Glyph = GlyphKind.Folder };
+    private readonly PillButton _organizeBtn = new() { Text = "云端直移/复制", Variant = ButtonVariant.Secondary, Glyph = GlyphKind.Cloud };
     private readonly PillButton _testBtn = new() { Text = "测试连接", Variant = ButtonVariant.Secondary, Glyph = GlyphKind.Plug };
     private readonly NoticeBanner _notice = new();
 
@@ -255,12 +256,16 @@ public sealed class MainForm : Form
         _mountBtn.Click += (_, _) => { if (Selected != null) MountDrive(Selected); };
         _unmountBtn.Click += async (_, _) => { if (Selected != null) await _manager.UnmountAsync(Selected); };
         _openBtn.Click += (_, _) => OpenExplorer();
+        _organizeBtn.Click += (_, _) => OpenCloudOrganizer();
         _testBtn.Click += async (_, _) => await TestSelectedDriveAsync();
+
+        _tips.SetToolTip(_organizeBtn, "直接调用云端服务端 API 移动、复制与重命名文件/文件夹（0 本地流量）");
 
         _detailCard.Controls.Add(_detailCanvas);
         _detailCard.Controls.Add(_mountBtn);
         _detailCard.Controls.Add(_unmountBtn);
         _detailCard.Controls.Add(_openBtn);
+        _detailCard.Controls.Add(_organizeBtn);
         _detailCard.Controls.Add(_testBtn);
         Controls.Add(_detailCard);
         Controls.Add(_notice);
@@ -432,7 +437,7 @@ public sealed class MainForm : Form
         int ch = _detailCard.Height;
         bool hasSelection = Selected != null;
 
-        _mountBtn.Visible = _unmountBtn.Visible = _openBtn.Visible = _testBtn.Visible = hasSelection;
+        _mountBtn.Visible = _unmountBtn.Visible = _openBtn.Visible = _organizeBtn.Visible = _testBtn.Visible = hasSelection;
 
         if (!hasSelection)
         {
@@ -441,22 +446,25 @@ public sealed class MainForm : Form
         }
 
         int btnH = U(38);
-        int btnGap = U(10);
+        int btnGap = U(8);
         int btnY = Math.Max(pad, ch - pad - btnH);
 
         _detailCanvas.SetBounds(pad, pad, Math.Max(1, cw - pad * 2), Math.Max(U(80), btnY - pad - U(10)));
 
         int x = pad;
-        int mW = _mountBtn.MeasurePreferredWidth(92);
+        int mW = _mountBtn.MeasurePreferredWidth(84);
         _mountBtn.SetBounds(x, btnY, mW, btnH); x += mW + btnGap;
 
-        int uW = _unmountBtn.MeasurePreferredWidth(92);
+        int uW = _unmountBtn.MeasurePreferredWidth(84);
         _unmountBtn.SetBounds(x, btnY, uW, btnH); x += uW + btnGap;
 
-        int oW = _openBtn.MeasurePreferredWidth(140);
+        int oW = _openBtn.MeasurePreferredWidth(108);
         _openBtn.SetBounds(x, btnY, oW, btnH); x += oW + btnGap;
 
-        int tW = _testBtn.MeasurePreferredWidth(104);
+        int orgW = _organizeBtn.MeasurePreferredWidth(128);
+        _organizeBtn.SetBounds(x, btnY, orgW, btnH); x += orgW + btnGap;
+
+        int tW = _testBtn.MeasurePreferredWidth(96);
         if (x + tW <= cw - pad)
         {
             _testBtn.SetBounds(x, btnY, tW, btnH);
@@ -753,6 +761,14 @@ public sealed class MainForm : Form
         SyncSpinnerLoop();
     }
 
+    private void OpenCloudOrganizer(DriveConfig target = null)
+    {
+        var drive = target ?? Selected;
+        if (drive == null) return;
+        using var form = new CloudOrganizerForm(drive, _manager);
+        form.ShowDialog(this);
+    }
+
     private void OpenExplorer(DriveConfig target = null)
     {
         var drive = target ?? Selected;
@@ -880,6 +896,7 @@ public sealed class MainForm : Form
 
         var openItem = menu.Items.Add("打开资源管理器", null, (_, _) => OpenExplorer(d));
         openItem.Enabled = st == MountState.Mounted;
+        menu.Items.Add("云端直移 / 复制（0 本地流量）", null, (_, _) => OpenCloudOrganizer(d));
 
         menu.Items.Add(new ToolStripSeparator());
         var editItem = menu.Items.Add("编辑配置", null, (_, _) => EditDrive(d));
@@ -914,12 +931,13 @@ public sealed class MainForm : Form
 
         if (d == null)
         {
-            _mountBtn.Enabled = _unmountBtn.Enabled = _openBtn.Enabled = _testBtn.Enabled = false;
+            _mountBtn.Enabled = _unmountBtn.Enabled = _openBtn.Enabled = _organizeBtn.Enabled = _testBtn.Enabled = false;
             return;
         }
         _mountBtn.Enabled = state is MountState.Unmounted or MountState.Error;
         _unmountBtn.Enabled = state is MountState.Mounted or MountState.Mounting;
         _openBtn.Enabled = state == MountState.Mounted;
+        _organizeBtn.Enabled = true;
         _testBtn.Enabled = !_testingSelected;
     }
 
