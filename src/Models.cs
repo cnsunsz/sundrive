@@ -66,8 +66,18 @@ public sealed class DriveConfig
     public IEnumerable<string> Validate()
     {
         if (string.IsNullOrWhiteSpace(Name)) yield return "名称不能为空";
-        if (DriveLetter.Length != 1 || DriveLetter[0] < 'C' || DriveLetter[0] > 'Z')
+        if (string.IsNullOrEmpty(DriveLetter) || DriveLetter.Length != 1 ||
+            DriveLetter[0] < 'C' || DriveLetter[0] > 'Z')
             yield return "盘符必须是 C-Z 之间的一个字母";
+        if (Port < 0 || Port > 65535) yield return "端口必须在 0-65535 之间";
+        if (!string.IsNullOrWhiteSpace(CacheMaxSize) &&
+            !System.Text.RegularExpressions.Regex.IsMatch(CacheMaxSize.Trim(),
+                @"^(?i)(off|\d+(\.\d+)?[kmgt]?)$"))
+            yield return "本地缓存上限格式不对，示例：50G、500M、off";
+        if (!string.IsNullOrWhiteSpace(Endpoint) &&
+            !Endpoint.Trim().StartsWith("http://", StringComparison.OrdinalIgnoreCase) &&
+            !Endpoint.Trim().StartsWith("https://", StringComparison.OrdinalIgnoreCase))
+            yield return "Endpoint 需要以 http:// 或 https:// 开头";
         switch (Type)
         {
             case StorageType.CloudflareR2:
@@ -84,6 +94,9 @@ public sealed class DriveConfig
                 break;
             case StorageType.WebDav:
                 if (string.IsNullOrWhiteSpace(Url)) yield return "WebDAV 需要填写 URL";
+                else if (!Url.Trim().StartsWith("http://", StringComparison.OrdinalIgnoreCase) &&
+                         !Url.Trim().StartsWith("https://", StringComparison.OrdinalIgnoreCase))
+                    yield return "WebDAV URL 需要以 http:// 或 https:// 开头";
                 break;
             case StorageType.Sftp:
             case StorageType.Ftp:
