@@ -24,6 +24,12 @@ jobs:
       - name: Self-test core logic
         run: dotnet run --project tests/SelfTest
 
+      # Icon binaries are generated from tools/make_icon.py, not committed.
+      - name: Generate app icon
+        run: |
+          pip install pillow
+          python tools/make_icon.py
+
       - name: Publish self-contained single-file exe
         run: dotnet publish SunDrive.csproj -c Release -o publish
 
