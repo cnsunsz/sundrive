@@ -34,7 +34,7 @@ public static class Theme
     public static Font Body => Font(10f);
     public static Font BodyBold => Font(10f, FontStyle.Bold);
     public static Font Caption => Font(9f);
-    public static Font Mono => new("Consolas", 8.5f);
+    public static Font Mono => new("Consolas", 9f);
 
     public static GraphicsPath RoundedPath(RectangleF rect, float radius)
     {
@@ -219,13 +219,15 @@ public sealed class IosToggle : Control
     {
         var g = e.Graphics;
         g.Clear(Parent?.BackColor ?? Theme.Background);
-        const int w = 51, h = 31;
+        float scale = DeviceDpi / 96f;
+        int w = (int)(51 * scale), h = Math.Min(Height, (int)(31 * scale));
         var track = new Rectangle(0, (Height - h) / 2, w, h);
         var trackColor = !Enabled ? Theme.SecondaryFill : Checked ? Theme.Green : ColorTranslator.FromHtml("#E9E9EA");
         Theme.FillRounded(g, track, h / 2, trackColor);
-        int knob = h - 4;
-        int knobX = Checked ? track.Right - knob - 2 : track.X + 2;
-        var knobRect = new Rectangle(knobX, track.Y + 2, knob, knob);
+        int pad = Math.Max(2, (int)(2 * scale));
+        int knob = h - pad * 2;
+        int knobX = Checked ? track.Right - knob - pad : track.X + pad;
+        var knobRect = new Rectangle(knobX, track.Y + pad, knob, knob);
         g.SmoothingMode = SmoothingMode.AntiAlias;
         using (var shadow = new SolidBrush(Color.FromArgb(40, 0, 0, 0)))
             g.FillEllipse(shadow, knobRect.X, knobRect.Y + 1, knob, knob);
@@ -233,7 +235,8 @@ public sealed class IosToggle : Control
             g.FillEllipse(brush, knobRect);
         if (!string.IsNullOrEmpty(Text))
         {
-            var textRect = new Rectangle(w + 10, 0, Math.Max(0, Width - w - 10), Height);
+            int gap = (int)(10 * scale);
+            var textRect = new Rectangle(w + gap, 0, Math.Max(0, Width - w - gap), Height);
             TextRenderer.DrawText(g, Text, Font, textRect,
                 Enabled ? Theme.TextPrimary : Theme.TextSecondary,
                 TextFormatFlags.Left | TextFormatFlags.VerticalCenter | TextFormatFlags.EndEllipsis);
@@ -250,7 +253,7 @@ public sealed class RoundedTextBox : Panel
     public RoundedTextBox()
     {
         Height = 36;
-        BackColor = Theme.Background;
+        BackColor = Theme.Card; // corners blend with the white card behind
         DoubleBuffered = true;
         _inner.BorderStyle = BorderStyle.None;
         _inner.BackColor = Theme.InputFill;
@@ -275,8 +278,9 @@ public sealed class RoundedTextBox : Panel
 
     private void LayoutInner()
     {
+        int padX = (int)(12 * DeviceDpi / 96.0);
         int y = Math.Max(0, (Height - _inner.PreferredHeight) / 2);
-        _inner.SetBounds(12, y, Math.Max(10, Width - 24), _inner.PreferredHeight);
+        _inner.SetBounds(padX, y, Math.Max(10, Width - padX * 2), _inner.PreferredHeight);
     }
 
     protected override void OnResize(EventArgs e) { base.OnResize(e); LayoutInner(); Invalidate(); }
