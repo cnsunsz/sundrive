@@ -115,6 +115,24 @@ public static class SelfTest
         Check("validate catches problems", bad.Validate().Count() >= 3,
             string.Join(";", bad.Validate()));
 
+        // --- bucket list parsing (rclone lsd output) ---
+        var lsd = "          -1 2026-01-01 00:00:00        -1 my-bucket\n" +
+                  "          -1 2025-12-31 23:59:59        -1 photos-2026\n" +
+                  "           0 2026-06-15 12:30:45         0 archive\n";
+        var buckets = Core.ParseBucketList(lsd);
+        Check("parse buckets count", buckets.Count == 3, string.Join(",", buckets));
+        Check("parse buckets names", buckets[0] == "my-bucket" && buckets[1] == "photos-2026" &&
+              buckets[2] == "archive");
+        Check("parse buckets empty output", Core.ParseBucketList("").Count == 0 &&
+              Core.ParseBucketList(null).Count == 0 && Core.ParseBucketList("  \n \n").Count == 0);
+        var spaced = Core.ParseBucketList("          -1 2026-01-01 00:00:00        -1 my bucket name\r\n");
+        Check("parse bucket name with spaces", spaced.Count == 1 && spaced[0] == "my bucket name",
+            string.Join(",", spaced));
+        Check("parse buckets ignores junk lines",
+            Core.ParseBucketList("NOTICE: something\n" + lsd).Count == 3);
+        var dup = Core.ParseBucketList(lsd + "          -1 2026-01-02 00:00:00        -1 my-bucket\n");
+        Check("parse buckets dedupes", dup.Count == 3);
+
         Console.WriteLine($"SunDrive self-test: {_passed} passed, {_failed} failed");
         return _failed == 0 ? 0 : 1;
     }
