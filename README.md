@@ -1,5 +1,7 @@
 # SunDrive
 
+<p align="center"><img src="assets/icon.png" width="128" alt="SunDrive 图标"></p>
+
 把云存储挂载为 Windows 本地盘符的桌面软件，参考 RaiDrive 的使用方式，但：
 
 - **读写都可以**，包括 Cloudflare R2 / S3 这类对象存储（RaiDrive 免费版与学生版对对象存储只读）
@@ -17,6 +19,8 @@
 - 系统托盘：关闭窗口最小化到托盘，托盘菜单可全部挂载/卸载/退出
 - 底部日志区显示 rclone 输出，方便排查
 - 密钥在配置中用 Windows DPAPI（当前用户）加密存储
+- iOS 风浅色界面：圆角卡片、胶囊按钮、iOS 开关、状态圆点（v0.2.0）
+- R2 / S3 桶名自动加载：填好账号与密钥后自动列出账号下的桶，下拉选择，也可手输（v0.2.0，学 RaiDrive）
 
 <!-- 截图占位：docs/screenshot.png -->
 
@@ -25,8 +29,8 @@
 1. 安装 [WinFsp](https://winfsp.dev/rel/)（一路下一步）。
 2. 下载 Release 里的 `SunDrive-win-x64.zip`，解压。包内已附带官方 rclone（Windows 版）；如果用源码构建的版本没有附带，请把 `rclone.exe` 放到 SunDrive.exe 同目录，或从 https://rclone.org/downloads/ 下载后加入 PATH。
 3. 运行 `SunDrive.exe`，点「添加存储」：
-   - **Cloudflare R2**：填账号 ID（或 endpoint）、Access Key ID、Secret Access Key、桶名。密钥在 Cloudflare 后台「R2 → 管理 R2 API 令牌」创建，权限选「对象读和写」。
-   - **S3 兼容**：填 endpoint、region（可空）、Access Key、Secret Key、桶名。
+   - **Cloudflare R2**：填账号 ID（或 endpoint）、Access Key ID、Secret Access Key，桶名会自动加载下拉选择（也可手输，或点「加载桶列表」手动刷新）。密钥在 Cloudflare 后台「R2 → 管理 R2 API 令牌」创建，权限选「对象读和写」。
+   - **S3 兼容**：填 endpoint、region（可空）、Access Key、Secret Key，桶名同样自动加载。
    - **WebDAV**：填 URL、用户名、密码。
    - **SFTP / FTP**：填主机、端口、用户名、密码（SFTP 也可填私钥路径）。
 4. 选盘符，点「挂载」，资源管理器里出现对应盘符即可读写。
@@ -47,6 +51,8 @@
 需要 .NET 8 SDK（Windows 上构建，或任意平台交叉编译）：
 
 ```powershell
+pip install pillow
+python tools/make_icon.py   # 生成 assets/app.ico 与 assets/icon.png（图标二进制不进仓库）
 dotnet publish SunDrive.csproj -c Release -o publish
 ```
 
