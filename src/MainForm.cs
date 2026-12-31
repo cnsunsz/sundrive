@@ -23,7 +23,7 @@ public sealed class MainForm : Form
     private readonly Label _detailBody = new()
     {
         Font = Theme.Body, ForeColor = Theme.TextSecondary, AutoSize = false,
-        Dock = DockStyle.Fill, Padding = new Padding(0, 6, 0, 0),
+        Dock = DockStyle.Fill, Padding = new Padding(0, 10, 0, 0),
     };
     private readonly TextBox _log = new()
     {
@@ -31,9 +31,9 @@ public sealed class MainForm : Form
         Dock = DockStyle.Fill, Font = Theme.Mono, BorderStyle = BorderStyle.None,
         BackColor = Theme.Card, ForeColor = Theme.TextPrimary,
     };
-    private readonly PillButton _mountBtn = new() { Text = "挂载", Width = 120, Primary = true };
-    private readonly PillButton _unmountBtn = new() { Text = "卸载", Width = 120 };
-    private readonly PillButton _openBtn = new() { Text = "打开资源管理器", Width = 170 };
+    private readonly PillButton _mountBtn = new() { Text = "挂载", Width = 128, Height = 42, Primary = true };
+    private readonly PillButton _unmountBtn = new() { Text = "卸载", Width = 128, Height = 42 };
+    private readonly PillButton _openBtn = new() { Text = "打开资源管理器", Width = 184, Height = 42 };
     private readonly IosToggle _autostartToggle = new() { Text = "开机自启", Width = 150 };
     private readonly NotifyIcon _tray = new();
     private readonly Timer _timer = new() { Interval = 1500 };
@@ -66,7 +66,7 @@ public sealed class MainForm : Form
         {
             CheckDependencies();
             foreach (var d in _config.Drives.Where(d => d.AutoMount))
-                MountDrive(d);
+                MountDrive(d, silent: true);
             RefreshList();
         };
     }
@@ -88,27 +88,30 @@ public sealed class MainForm : Form
         };
         var version = new Label
         {
-            Text = "v0.2.0", Font = Theme.Caption, ForeColor = Theme.TextSecondary,
+            Text = "v0.2.1", Font = Theme.Caption, ForeColor = Theme.TextSecondary,
             AutoSize = true, Anchor = AnchorStyles.Top | AnchorStyles.Right,
         };
-        version.Location = new Point(Width - version.PreferredWidth - 24, 24);
         header.Controls.AddRange(new Control[] { title, subtitle, version });
+        header.Resize += (_, _) =>
+            version.Location = new Point(header.ClientSize.Width - version.PreferredWidth - 24, 24);
 
         // Toolbar
         var toolbar = new Panel { Dock = DockStyle.Top, Height = 56, BackColor = Theme.Background };
-        var add = new PillButton { Text = "＋ 添加存储", Width = 140, Primary = true, Location = new Point(20, 8) };
-        var edit = new PillButton { Text = "编辑", Width = 90, Location = new Point(172, 8) };
-        var delete = new PillButton { Text = "删除", Width = 90, Danger = true, Location = new Point(274, 8) };
-        var mountAll = new PillButton { Text = "全部挂载", Width = 120, Location = new Point(376, 8) };
-        var unmountAll = new PillButton { Text = "全部卸载", Width = 120, Location = new Point(508, 8) };
+        var add = new PillButton { Text = "＋ 添加存储", Width = 144, Height = 42, Primary = true, Location = new Point(20, 7) };
+        var edit = new PillButton { Text = "编辑", Width = 92, Height = 42, Location = new Point(172, 7) };
+        var delete = new PillButton { Text = "删除", Width = 92, Height = 42, Danger = true, Location = new Point(274, 7) };
+        var mountAll = new PillButton { Text = "全部挂载", Width = 124, Height = 42, Location = new Point(376, 7) };
+        var unmountAll = new PillButton { Text = "全部卸载", Width = 124, Height = 42, Location = new Point(508, 7) };
         add.Click += (_, _) => AddDrive();
         edit.Click += (_, _) => EditDrive();
         delete.Click += (_, _) => DeleteDrive();
         mountAll.Click += (_, _) => { foreach (var d in _config.Drives) MountDrive(d); };
-        unmountAll.Click += (_, _) => _manager.UnmountAll(_config.Drives);
+        unmountAll.Click += async (_, _) => await _manager.UnmountAllAsync(_config.Drives);
         _autostartToggle.Checked = _config.StartWithWindows;
         _autostartToggle.Anchor = AnchorStyles.Top | AnchorStyles.Right;
-        _autostartToggle.Location = new Point(Width - _autostartToggle.Width - 20, 12);
+        toolbar.Resize += (_, _) =>
+            _autostartToggle.Location = new Point(
+                toolbar.ClientSize.Width - _autostartToggle.Width - 20, 12);
         _autostartToggle.CheckedChanged += (_, _) =>
         {
             _config.StartWithWindows = _autostartToggle.Checked;
@@ -142,7 +145,7 @@ public sealed class MainForm : Form
         _mountBtn.Margin = new Padding(0, 0, 12, 0);
         _unmountBtn.Margin = new Padding(0, 0, 12, 0);
         _mountBtn.Click += (_, _) => { if (Selected != null) MountDrive(Selected); };
-        _unmountBtn.Click += (_, _) => { if (Selected != null) _manager.Unmount(Selected); };
+        _unmountBtn.Click += async (_, _) => { if (Selected != null) await _manager.UnmountAsync(Selected); };
         _openBtn.Click += (_, _) => OpenExplorer();
         actions.Controls.AddRange(new Control[] { _mountBtn, _unmountBtn, _openBtn });
 
@@ -196,7 +199,7 @@ public sealed class MainForm : Form
         var menu = new ContextMenuStrip();
         menu.Items.Add("打开主窗口", null, (_, _) => ShowWindow());
         menu.Items.Add("全部挂载", null, (_, _) => { foreach (var d in _config.Drives) MountDrive(d); });
-        menu.Items.Add("全部卸载", null, (_, _) => _manager.UnmountAll(_config.Drives));
+        menu.Items.Add("全部卸载", null, async (_, _) => await _manager.UnmountAllAsync(_config.Drives));
         menu.Items.Add(new ToolStripSeparator());
         menu.Items.Add("退出", null, (_, _) => ExitApp());
         _tray.Icon = Icon;
@@ -219,12 +222,20 @@ public sealed class MainForm : Form
         try
         {
             if (File.Exists(_manager.ConfigPath))
-                _config = Core.DeserializeConfig(File.ReadAllText(_manager.ConfigPath), SecretProtector.Unprotect);
+                _config = Core.DeserializeConfig(File.ReadAllText(_manager.ConfigPath),
+                    SecretProtector.Unprotect,
+                    _ => AppendLog("有密钥无法解密（配置可能来自其他 Windows 账号），已清空该密钥，请重新填写"));
         }
         catch (Exception ex)
         {
-            MessageBox.Show("读取配置失败，将使用空配置：\n" + ex.Message, "SunDrive",
-                MessageBoxButtons.OK, MessageBoxIcon.Warning);
+            try // keep the broken file for recovery instead of overwriting it
+            {
+                if (File.Exists(_manager.ConfigPath))
+                    File.Copy(_manager.ConfigPath, _manager.ConfigPath + ".bak", overwrite: true);
+            }
+            catch { /* best effort */ }
+            MessageBox.Show("读取配置失败，将使用空配置（原文件已备份为 drives.json.bak）：\n" + ex.Message,
+                "SunDrive", MessageBoxButtons.OK, MessageBoxIcon.Warning);
             _config = new AppConfig();
         }
     }
@@ -232,7 +243,9 @@ public sealed class MainForm : Form
     private void SaveConfig()
     {
         Directory.CreateDirectory(_manager.AppDataDir);
-        File.WriteAllText(_manager.ConfigPath, Core.SerializeConfig(_config, SecretProtector.Protect));
+        var tmp = _manager.ConfigPath + ".tmp";
+        File.WriteAllText(tmp, Core.SerializeConfig(_config, SecretProtector.Protect));
+        File.Move(tmp, _manager.ConfigPath, overwrite: true);
         _manager.WriteRcloneConf(_config);
     }
 
@@ -277,13 +290,13 @@ public sealed class MainForm : Form
         RefreshList();
     }
 
-    private void DeleteDrive()
+    private async void DeleteDrive()
     {
         var drive = Selected;
         if (drive == null) return;
         if (MessageBox.Show(this, $"删除存储「{drive.Name}」？云端文件不会被删除。", "SunDrive",
                 MessageBoxButtons.YesNo, MessageBoxIcon.Question) != DialogResult.Yes) return;
-        _manager.Unmount(drive);
+        await _manager.UnmountAsync(drive); // flush cache & release letter first
         _config.Drives.Remove(drive);
         if (_selectedId == drive.Id) _selectedId = null;
         SaveConfig();
@@ -300,11 +313,12 @@ public sealed class MainForm : Form
         return "R";
     }
 
-    private void MountDrive(DriveConfig drive)
+    private void MountDrive(DriveConfig drive, bool silent = false)
     {
         if (!_manager.Mount(drive, _config, out var error))
         {
             AppendLog($"[{drive.Name}] {error}");
+            if (silent) { RefreshList(); return; } // auto-mount: log only, no popups
             if (error.Contains("rclone.exe")) OfferDownload("rclone", "https://rclone.org/downloads/");
             else if (error.Contains("WinFsp")) OfferDownload("WinFsp", "https://winfsp.dev/rel/");
             else MessageBox.Show(this, error, "SunDrive", MessageBoxButtons.OK, MessageBoxIcon.Warning);
@@ -352,11 +366,12 @@ public sealed class MainForm : Form
         _cards.Controls.Clear();
         if (_config.Drives.Count == 0)
         {
-            var empty = new CardPanel { Height = 110, Margin = new Padding(0, 0, 0, 12) };
+            var empty = new CardPanel { Height = 132, Margin = new Padding(0, 0, 0, 12), Padding = new Padding(20) };
             empty.Controls.Add(new Label
             {
-                Text = "还没有存储\n点上方「添加存储」，填好 R2 / S3 / WebDAV / SFTP / FTP 信息即可挂载为本地盘符，读写都可以。",
+                Text = "还没有存储\n\n点上方「添加存储」，填好 R2 / S3 / WebDAV / SFTP / FTP\n信息即可挂载为本地盘符，读写都可以。",
                 Font = Theme.Body, ForeColor = Theme.TextSecondary, Dock = DockStyle.Fill,
+                TextAlign = ContentAlignment.MiddleCenter,
             });
             _cards.Controls.Add(empty);
         }
@@ -426,14 +441,15 @@ public sealed class MainForm : Form
         base.OnFormClosing(e);
     }
 
-    private void ExitApp()
+    private async void ExitApp()
     {
         if (_manager.AnyMounted)
         {
+            ShowWindow(); // dialog must be visible even when exiting from tray
             var result = MessageBox.Show(this, "还有存储正在挂载，退出前全部卸载吗？",
                 "SunDrive", MessageBoxButtons.YesNoCancel, MessageBoxIcon.Question);
             if (result == DialogResult.Cancel) return;
-            if (result == DialogResult.Yes) _manager.UnmountAll(_config.Drives);
+            if (result == DialogResult.Yes) await _manager.UnmountAllAsync(_config.Drives);
         }
         _reallyExit = true;
         _tray.Visible = false;
@@ -466,18 +482,20 @@ public sealed class MainForm : Form
                 _selected ? Theme.SelectedFill : Theme.Card,
                 _selected ? Theme.Primary : Theme.Separator);
 
+            float sc = DeviceDpi / 96f;
+            int S(double v) => (int)Math.Round(v * sc);
             // drive letter badge
-            var badge = new Rectangle(14, 17, 44, 44);
-            Theme.FillRounded(g, badge, 12, Theme.Primary);
+            var badge = new Rectangle(S(14), (Height - S(44)) / 2, S(44), S(44));
+            Theme.FillRounded(g, badge, S(12), Theme.Primary);
             TextRenderer.DrawText(g, _drive.DriveLetter + ":", Theme.Font(13f, FontStyle.Bold),
                 badge, Color.White,
                 TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter);
 
-            int textX = 72;
-            var nameRect = new Rectangle(textX, 13, Math.Max(40, Width - textX - 118), 26);
+            int textX = S(72);
+            var nameRect = new Rectangle(textX, S(12), Math.Max(40, Width - textX - S(118)), S(26));
             TextRenderer.DrawText(g, _drive.Name, Theme.BodyBold, nameRect, Theme.TextPrimary,
                 TextFormatFlags.Left | TextFormatFlags.VerticalCenter | TextFormatFlags.EndEllipsis);
-            var subRect = new Rectangle(textX, 41, Math.Max(40, Width - textX - 118), 22);
+            var subRect = new Rectangle(textX, S(40), Math.Max(40, Width - textX - S(118)), S(22));
             TextRenderer.DrawText(g,
                 $"{StorageTypeNames.Display(_drive.Type)} · {(_drive.ReadOnly ? "只读" : "可读写")}",
                 Theme.Caption, subRect, Theme.TextSecondary,
@@ -493,10 +511,10 @@ public sealed class MainForm : Form
             };
             var status = StateText(_state);
             var statusSize = TextRenderer.MeasureText(status, Theme.Caption);
-            int statusX = Width - statusSize.Width - 16;
+            int statusX = Width - statusSize.Width - S(16);
             g.SmoothingMode = System.Drawing.Drawing2D.SmoothingMode.AntiAlias;
             using (var brush = new SolidBrush(dotColor))
-                g.FillEllipse(brush, statusX - 16, Height / 2 - 5, 10, 10);
+                g.FillEllipse(brush, statusX - S(16), Height / 2 - S(5), S(10), S(10));
             TextRenderer.DrawText(g, status, Theme.Caption,
                 new Rectangle(statusX, 0, statusSize.Width + 4, Height),
                 _state == MountState.Error ? Theme.Red : Theme.TextSecondary,
