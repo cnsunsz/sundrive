@@ -217,7 +217,7 @@ public static class Core
     /// - --no-modtime / --no-checksum / --vfs-fast-fingerprint eliminate redundant S3 HEADs.
     /// - Bounded timeouts prevent 5m x 10 retry hangs when R2/S3 drops a packet.</summary>
     public static List<string> BuildMountArgs(DriveConfig d, string rcloneConfPath,
-        int rcPort = 0, string rcPass = null)
+        int rcPort = 0, string rcPass = null, string cacheDir = null)
     {
         var args = new List<string>
         {
@@ -245,6 +245,11 @@ public static class Core
             "--low-level-retries", "3",
             "--retries", "2",
         };
+        if (!string.IsNullOrWhiteSpace(cacheDir))
+        {
+            args.Add("--cache-dir");
+            args.Add(cacheDir);
+        }
         if (rcPort > 0)
         {
             args.Add("--rc");

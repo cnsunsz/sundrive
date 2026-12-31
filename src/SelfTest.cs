@@ -216,6 +216,12 @@ public static class SelfTest
         var p4 = Core.ParseWindowsProxy("");
         Check("parse empty proxy", p4.HttpProxy == null && p4.HttpsProxy == null);
 
+        // --- v0.4.0 managed cache-dir ---
+        var cachedArgs = Core.BuildMountArgs(r2, "conf", rcPort: 5572, rcPass: "pw", cacheDir: @"C:\cache\sundrive");
+        Check("mount args include custom cache-dir",
+            cachedArgs.Contains("--cache-dir") &&
+            cachedArgs[cachedArgs.IndexOf("--cache-dir") + 1] == @"C:\cache\sundrive");
+
         Console.WriteLine($"SunDrive self-test: {_passed} passed, {_failed} failed");
         return _failed == 0 ? 0 : 1;
     }

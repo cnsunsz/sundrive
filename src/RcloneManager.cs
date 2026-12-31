@@ -2,11 +2,13 @@ using System;
 using System.Collections.Generic;
 using System.Diagnostics;
 using System.IO;
+using System.IO.Compression;
 using System.Linq;
 using System.Net;
 using System.Net.Http;
 using System.Net.Http.Headers;
 using System.Net.Sockets;
+using System.Reflection;
 using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
@@ -29,7 +31,7 @@ public readonly record struct DriveStats(double SpeedBytesPerSec, long TotalByte
 /// - Unmount uses rclone's local RC API (/mount/unmount + /core/quit fallback) to
 ///   flush VFS cache gracefully before resorting to process termination.
 /// - UTF-8 encoding is forced on rclone stdout/stderr to prevent CJK mojibake.</summary>
-public sealed class RcloneManager
+public sealed class RcloneManager : IDisposable
 {
     private static readonly TimeSpan MountTimeout = TimeSpan.FromSeconds(45);
     private static readonly HttpClient SharedHttp = new(new SocketsHttpHandler
@@ -41,8 +43,10 @@ public sealed class RcloneManager
         Timeout = Timeout.InfiniteTimeSpan,
     };
 
-    public bool UseSystemProxy { get; set; } = true;
+    private static readonly object ExtractGate = new();
+    private static string _extractedRclonePath;
 
+    private readonly ProcessJobObject _job = new();
     private readonly Dictionary<string, Process> _processes = new();
     private readonly Dictionary<string, MountState> _states = new();
     private readonly Dictionary<string, DateTime> _mountStarted = new();
@@ -51,14 +55,27 @@ public sealed class RcloneManager
     private readonly object _gate = new();
     private int _statsPolling;
 
+    public bool UseSystemProxy { get; set; } = true;
+
     public event Action<string> Log;
     public event Action StateChanged;
     public event Action StatsUpdated;
 
     public string AppDataDir { get; } = Path.Combine(
         Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData), "SunDrive");
+    public string LocalDataDir { get; } = Path.Combine(
+        Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "SunDrive");
     public string ConfigPath => Path.Combine(AppDataDir, "drives.json");
     public string RcloneConfPath => Path.Combine(AppDataDir, "rclone.conf");
+    public string CacheDir => Path.Combine(LocalDataDir, "cache");
+    private static string RuntimeRootDir => Path.Combine(
+        Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "SunDrive", "runtime");
+    private static string SessionRuntimeDir => Path.Combine(RuntimeRootDir, $"session-{Environment.ProcessId}");
+
+    public RcloneManager()
+    {
+        SweepStaleRuntimeFiles();
+    }
 
     public MountState StateOf(DriveConfig d)
     {
@@ -105,11 +122,41 @@ public sealed class RcloneManager
         }
     }
 
-    /// <summary>Find rclone.exe: next to SunDrive.exe first, then PATH.</summary>
+    /// <summary>True if rclone.exe is embedded inside this single-file executable.</summary>
+    public static bool HasEmbeddedRclone()
+    {
+        var asm = Assembly.GetExecutingAssembly();
+        return asm.GetManifestResourceNames()
+            .Any(n => n.EndsWith("rclone.exe.gz", StringComparison.OrdinalIgnoreCase));
+    }
+
+    /// <summary>Check if rclone is available WITHOUT extracting embedded binary to disk yet.</summary>
+    public static bool IsRcloneAvailable(out bool isEmbedded)
+    {
+        isEmbedded = false;
+        var local = Path.Combine(AppContext.BaseDirectory, "rclone.exe");
+        if (File.Exists(local)) return true;
+        if (HasEmbeddedRclone()) { isEmbedded = true; return true; }
+        return FindRcloneInPath() != null;
+    }
+
+    /// <summary>Locate rclone.exe:
+    /// 1. Adjacent rclone.exe (manual override)
+    /// 2. Embedded rclone.exe.gz lazily extracted to per-session runtime dir (auto-deleted on exit)
+    /// 3. rclone.exe on PATH</summary>
     public static string FindRclone()
     {
         var local = Path.Combine(AppContext.BaseDirectory, "rclone.exe");
         if (File.Exists(local)) return local;
+
+        var embedded = EnsureEmbeddedRcloneExtracted();
+        if (embedded != null) return embedded;
+
+        return FindRcloneInPath();
+    }
+
+    private static string FindRcloneInPath()
+    {
         foreach (var dir in (Environment.GetEnvironmentVariable("PATH") ?? "").Split(';'))
         {
             if (string.IsNullOrWhiteSpace(dir)) continue;
@@ -121,6 +168,151 @@ public sealed class RcloneManager
             catch { /* malformed PATH entry */ }
         }
         return null;
+    }
+
+    private static string EnsureEmbeddedRcloneExtracted()
+    {
+        lock (ExtractGate)
+        {
+            if (!string.IsNullOrEmpty(_extractedRclonePath) && File.Exists(_extractedRclonePath))
+                return _extractedRclonePath;
+
+            var asm = Assembly.GetExecutingAssembly();
+            var resName = asm.GetManifestResourceNames()
+                .FirstOrDefault(n => n.EndsWith("rclone.exe.gz", StringComparison.OrdinalIgnoreCase));
+            if (resName == null) return null;
+
+            try
+            {
+                Directory.CreateDirectory(SessionRuntimeDir);
+                var target = Path.Combine(SessionRuntimeDir, "rclone.exe");
+                var tmp = target + ".tmp";
+                using (var raw = asm.GetManifestResourceStream(resName))
+                using (var gz = new GZipStream(raw, CompressionMode.Decompress))
+                using (var fs = new FileStream(tmp, FileMode.Create, FileAccess.Write, FileShare.None))
+                {
+                    gz.CopyTo(fs);
+                }
+                File.Move(tmp, target, overwrite: true);
+                _extractedRclonePath = target;
+                return target;
+            }
+            catch
+            {
+                return null;
+            }
+        }
+    }
+
+    /// <summary>Remove stale session folders left by previously killed processes
+    /// and any stray .probe-*.conf files.</summary>
+    private void SweepStaleRuntimeFiles()
+    {
+        try
+        {
+            if (Directory.Exists(RuntimeRootDir))
+            {
+                foreach (var dir in Directory.GetDirectories(RuntimeRootDir, "session-*"))
+                {
+                    var name = Path.GetFileName(dir);
+                    if (name.Length > 8 && int.TryParse(name[8..], out int pid) && pid != Environment.ProcessId)
+                    {
+                        bool alive = false;
+                        try
+                        {
+                            using var p = Process.GetProcessById(pid);
+                            alive = !p.HasExited;
+                        }
+                        catch { alive = false; }
+
+                        if (!alive)
+                        {
+                            try { Directory.Delete(dir, recursive: true); } catch { /* locked */ }
+                        }
+                    }
+                }
+                TryDeleteEmptyDir(RuntimeRootDir);
+            }
+        }
+        catch { /* best effort */ }
+
+        try
+        {
+            if (Directory.Exists(AppDataDir))
+            {
+                foreach (var f in Directory.GetFiles(AppDataDir, ".probe-*.conf"))
+                    try { File.Delete(f); } catch { /* ignore */ }
+            }
+        }
+        catch { /* best effort */ }
+    }
+
+    /// <summary>Delete temporary runtime files (extracted rclone.exe, rclone.conf,
+    /// probe configs, and optionally the managed VFS cache) when no mounts are active.</summary>
+    public bool CleanupRuntime(bool cleanCache)
+    {
+        if (AnyMounted) return false;
+        bool allClean = true;
+
+        // 1. Delete plaintext/obscured rclone.conf (drives.json is the DPAPI source of truth)
+        try { if (File.Exists(RcloneConfPath)) File.Delete(RcloneConfPath); } catch { allClean = false; }
+        try { if (File.Exists(RcloneConfPath + ".tmp")) File.Delete(RcloneConfPath + ".tmp"); } catch { /* ignore */ }
+
+        // 2. Delete extracted embedded rclone.exe for this session
+        lock (ExtractGate)
+        {
+            _extractedRclonePath = null;
+            try
+            {
+                if (Directory.Exists(SessionRuntimeDir))
+                    Directory.Delete(SessionRuntimeDir, recursive: true);
+            }
+            catch { allClean = false; }
+            TryDeleteEmptyDir(RuntimeRootDir);
+        }
+
+        // 3. Clean managed VFS cache if requested
+        if (cleanCache)
+        {
+            try
+            {
+                if (Directory.Exists(CacheDir))
+                    Directory.Delete(CacheDir, recursive: true);
+            }
+            catch { allClean = false; }
+        }
+
+        TryDeleteEmptyDir(LocalDataDir);
+        return allClean;
+    }
+
+    public bool ClearCacheOnly()
+    {
+        if (AnyMounted) return false;
+        try
+        {
+            if (Directory.Exists(CacheDir))
+                Directory.Delete(CacheDir, recursive: true);
+            TryDeleteEmptyDir(LocalDataDir);
+            return true;
+        }
+        catch { return false; }
+    }
+
+    private static void TryDeleteEmptyDir(string dir)
+    {
+        try
+        {
+            if (Directory.Exists(dir) && !Directory.EnumerateFileSystemEntries(dir).Any())
+                Directory.Delete(dir, false);
+        }
+        catch { /* ignore */ }
+    }
+
+    public void Dispose()
+    {
+        _job.Dispose();
+        CleanupRuntime(cleanCache: true);
     }
 
     public static bool IsWinFspInstalled()
@@ -247,7 +439,8 @@ public sealed class RcloneManager
 
         int rcPort = FreeLoopbackPort();
         string rcPass = Convert.ToHexString(RandomNumberGenerator.GetBytes(16));
-        var args = Core.BuildMountArgs(drive, RcloneConfPath, rcPort, rcPass);
+        Directory.CreateDirectory(CacheDir);
+        var args = Core.BuildMountArgs(drive, RcloneConfPath, rcPort, rcPass, CacheDir);
         var psi = new ProcessStartInfo
         {
             FileName = rclone,
@@ -290,6 +483,7 @@ public sealed class RcloneManager
         try
         {
             proc.Start();
+            _job.Assign(proc);
             proc.BeginOutputReadLine();
             proc.BeginErrorReadLine();
         }
@@ -526,6 +720,10 @@ public sealed class RcloneManager
             if (!_processes.ContainsKey(drive.Id))
                 _states[drive.Id] = markError ? MountState.Error : MountState.Unmounted;
         }
+        if (!AnyMounted)
+        {
+            try { if (File.Exists(RcloneConfPath)) File.Delete(RcloneConfPath); } catch { /* ignore */ }
+        }
         if (!markError) Log?.Invoke($"[{drive.Name}] 已卸载");
         StateChanged?.Invoke();
     }
@@ -615,6 +813,7 @@ public sealed class RcloneManager
         ApplyProxyEnvironment(psi, useSystemProxy);
         using var proc = new Process { StartInfo = psi };
         proc.Start();
+        _job.Assign(proc);
         var stdoutTask = proc.StandardOutput.ReadToEndAsync();
         var stderrTask = proc.StandardError.ReadToEndAsync();
         using var linked = CancellationTokenSource.CreateLinkedTokenSource(ct);

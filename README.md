@@ -24,13 +24,14 @@
 - v0.2.1：修复编辑窗在高 DPI 下布局塌陷；挂载超时自动报错清理、卸载走 rclone RC 优雅卸载刷缓存、开机自动挂载失败只记日志、单实例与 PerMonitorV2 高 DPI
 - v0.3.0：全新浅色 / 深色双主题（Win11 DWM 原生深色标题栏与滚动条）、60fps 轻量动画与全矢量图标；彻底修复高 DPI 截断、缩放重影与 GDI 字体泄漏；修复 rclone 进程竞态与 UTF-8 乱码；新增全后端一键测试连接、RC 实时传输速率与累计流量显示、可折叠日志抽屉与托盘唤醒
 - v0.3.1：针对 Windows + R2/S3 移动文件卡死进行挂载参数全面调优（`--network-mode` 网络盘模式、`--no-modtime`/`--no-checksum`/`--vfs-fast-fingerprint`、16M 读块与合理超时重试），并新增「系统代理」开关自动继承 Windows 系统代理
+- v0.4.0：真正单文件版（内置压缩 `rclone.exe`，只需一个 `SunDrive.exe` 即可运行）；全链路零残留设计（Win32 Job Object 内核级防僵尸进程、退出自动优雅卸载并清理内置解压文件、临时 `rclone.conf` 与本地 VFS 缓存）
 
 <!-- 截图占位：docs/screenshot.png -->
 
 ## 安装使用
 
 1. 安装 [WinFsp](https://winfsp.dev/rel/)（一路下一步）。
-2. 下载 Release 里的 `SunDrive-win-x64.zip`，解压。包内已附带官方 rclone（Windows 版）；如果用源码构建的版本没有附带，请把 `rclone.exe` 放到 SunDrive.exe 同目录，或从 https://rclone.org/downloads/ 下载后加入 PATH。
+2. 下载 Release 里的单文件 `SunDrive.exe`（或 `SunDrive-win-x64.zip`），直接双击运行即可——官方 `rclone` 已压缩内置在 `SunDrive.exe` 内部，无需额外放置 `rclone.exe`（如果同目录手动放了自定义 `rclone.exe` 仍可覆盖内置版本）。
 3. 运行 `SunDrive.exe`，点「添加存储」：
    - **Cloudflare R2**：填账号 ID（或 endpoint）、Access Key ID、Secret Access Key，桶名会自动加载下拉选择（也可手输，或点「加载桶列表」手动刷新）。密钥在 Cloudflare 后台「R2 → 管理 R2 API 令牌」创建，权限选「对象读和写」。
    - **S3 兼容**：填 endpoint、region（可空）、Access Key、Secret Key，桶名同样自动加载。

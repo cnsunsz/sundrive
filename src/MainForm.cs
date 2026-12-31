@@ -13,7 +13,7 @@ namespace SunDrive;
 
 public sealed class MainForm : Form
 {
-    public const string AppVersion = "v0.3.1";
+    public const string AppVersion = "v0.4.0";
     private const int MaxLogLines = 800;
 
     private readonly RcloneManager _manager = new();
@@ -550,6 +550,15 @@ public sealed class MainForm : Form
         menu.Items.Add("打开主窗口", null, (_, _) => ShowWindow());
         menu.Items.Add("全部挂载", null, (_, _) => { foreach (var d in _config.Drives) MountDrive(d); });
         menu.Items.Add("全部卸载", null, async (_, _) => await _manager.UnmountAllAsync(_config.Drives));
+        menu.Items.Add("清理本地缓存", null, (_, _) =>
+        {
+            if (_manager.AnyMounted)
+                _toast.ShowToast("请先卸载所有存储后再清理缓存", isError: true);
+            else if (_manager.ClearCacheOnly())
+                _toast.ShowToast("本地 VFS 缓存已清理");
+            else
+                _toast.ShowToast("清理缓存时有文件被占用", isError: true);
+        });
         menu.Items.Add(new ToolStripSeparator());
         menu.Items.Add("退出 SunDrive", null, (_, _) => ExitApp());
         _tray.Icon = Icon;
@@ -605,7 +614,10 @@ public sealed class MainForm : Form
             var tmp = _manager.ConfigPath + ".tmp";
             File.WriteAllText(tmp, Core.SerializeConfig(_config, SecretProtector.Protect));
             File.Move(tmp, _manager.ConfigPath, overwrite: true);
-            _manager.WriteRcloneConf(_config);
+            // Only keep rclone.conf on disk when at least one drive is mounted;
+            // Mount() regenerates it fresh to avoid leaving unencrypted credentials around.
+            if (_manager.AnyMounted)
+                _manager.WriteRcloneConf(_config);
         }
         catch (Exception ex)
         {
@@ -763,9 +775,9 @@ public sealed class MainForm : Form
     // ---------- Dependencies ----------
     private void CheckDependencies()
     {
-        bool hasRclone = RcloneManager.FindRclone() != null;
+        bool hasRclone = RcloneManager.IsRcloneAvailable(out bool isEmbedded);
         bool hasWinFsp = RcloneManager.IsWinFspInstalled();
-        _detailCanvas.SetDependencyStatus(hasRclone, hasWinFsp);
+        _detailCanvas.SetDependencyStatus(hasRclone, isEmbedded, hasWinFsp);
         if (!hasRclone)
             AppendLog("提示：未检测到 rclone.exe，请将 rclone.exe 放到程序目录或加入 PATH。");
         if (!hasWinFsp)
@@ -966,6 +978,7 @@ public sealed class MainForm : Form
             _tray.Visible = false;
             _tray.Dispose();
             _tips.Dispose();
+            _manager.Dispose();
         }
         base.Dispose(disposing);
     }
@@ -975,11 +988,13 @@ public sealed class MainForm : Form
         if (_manager.AnyMounted)
         {
             ShowWindow();
-            var result = MessageBox.Show(this, "还有云存储正在挂载，退出前全部优雅卸载吗？",
-                "退出 SunDrive", MessageBoxButtons.YesNoCancel, MessageBoxIcon.Question);
-            if (result == DialogResult.Cancel) return;
-            if (result == DialogResult.Yes) await _manager.UnmountAllAsync(_config.Drives);
+            var result = MessageBox.Show(this,
+                "还有云存储正在挂载。\n退出 SunDrive 将优雅卸载所有云盘并自动清理临时运行文件与缓存，确定退出吗？",
+                "退出 SunDrive", MessageBoxButtons.YesNo, MessageBoxIcon.Question);
+            if (result != DialogResult.Yes) return;
+            await _manager.UnmountAllAsync(_config.Drives);
         }
+        _manager.CleanupRuntime(cleanCache: true);
         _reallyExit = true;
         _tray.Visible = false;
         Close();
@@ -1318,6 +1333,7 @@ public sealed class MainForm : Form
         private MountState _state;
         private DriveStats? _stats;
         private bool _hasRclone = true;
+        private bool _rcloneEmbedded;
         private bool _hasWinFsp = true;
         private float _fadeAnim = 1f;
         private float _spinnerAngle;
@@ -1332,9 +1348,10 @@ public sealed class MainForm : Form
                      ControlStyles.OptimizedDoubleBuffer | ControlStyles.ResizeRedraw, true);
         }
 
-        public void SetDependencyStatus(bool hasRclone, bool hasWinFsp)
+        public void SetDependencyStatus(bool hasRclone, bool rcloneEmbedded, bool hasWinFsp)
         {
             _hasRclone = hasRclone;
+            _rcloneEmbedded = rcloneEmbedded;
             _hasWinFsp = hasWinFsp;
             Invalidate();
         }
@@ -1516,7 +1533,7 @@ public sealed class MainForm : Form
             int halfW = (Width - gap) / 2;
             int envH = U(54);
             DrawEnvBadge(g, new Rectangle(0, y, halfW, envH), "rclone 引擎",
-                _hasRclone ? "已就绪" : "未找到 rclone.exe", _hasRclone, U);
+                _hasRclone ? (_rcloneEmbedded ? "已就绪（内置单文件）" : "已就绪") : "未找到 rclone.exe", _hasRclone, U);
             DrawEnvBadge(g, new Rectangle(halfW + gap, y, Width - halfW - gap, envH), "WinFsp 驱动",
                 _hasWinFsp ? "已安装" : "未安装（挂载必需）", _hasWinFsp, U);
 

@@ -30,33 +30,38 @@ jobs:
           pip install pillow
           python tools/make_icon.py
 
-      - name: Publish self-contained single-file exe
-        run: dotnet publish SunDrive.csproj -c Release -o publish
-
-      # Bundle the official rclone Windows build next to SunDrive.exe so
-      # users only need to install WinFsp. rclone is MIT licensed.
-      - name: Download official rclone (Windows amd64)
+      # Download official rclone (Windows amd64) and embed it compressed inside
+      # SunDrive.exe so users only need a single standalone executable.
+      - name: Download and embed official rclone (Windows amd64)
         shell: pwsh
         run: |
           Invoke-WebRequest https://downloads.rclone.org/rclone-current-windows-amd64.zip -OutFile rclone.zip
           Expand-Archive rclone.zip -DestinationPath rclone-extract
           $exe = Get-ChildItem rclone-extract -Recurse -Filter rclone.exe | Select-Object -First 1
-          Copy-Item $exe.FullName publish/rclone.exe
-          Remove-Item publish/SunDrive.pdb -ErrorAction SilentlyContinue
+          python tools/bundle_rclone.py $exe.FullName
 
-      - name: Package zip
+      - name: Publish true single-file SunDrive.exe
+        run: dotnet publish SunDrive.csproj -c Release -o publish
+
+      - name: Clean symbols and package zip
         shell: pwsh
-        run: Compress-Archive -Path publish/* -DestinationPath SunDrive-win-x64.zip
+        run: |
+          Remove-Item publish/SunDrive.pdb -ErrorAction SilentlyContinue
+          Compress-Archive -Path publish/SunDrive.exe -DestinationPath SunDrive-win-x64.zip
 
       - name: Upload artifact
         uses: actions/upload-artifact@v4
         with:
           name: SunDrive-win-x64
-          path: SunDrive-win-x64.zip
+          path: |
+            publish/SunDrive.exe
+            SunDrive-win-x64.zip
 
       - name: Create release on tag
         if: startsWith(github.ref, 'refs/tags/v')
         uses: softprops/action-gh-release@v2
         with:
-          files: SunDrive-win-x64.zip
+          files: |
+            publish/SunDrive.exe
+            SunDrive-win-x64.zip
           generate_release_notes: true

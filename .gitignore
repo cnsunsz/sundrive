@@ -7,3 +7,4 @@ rclone.exe
 *.zip
 assets/app.ico
 assets/icon.png
+assets/rclone.exe.gz
