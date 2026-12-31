@@ -1,0 +1,121 @@
+using System;
+using System.Collections.Generic;
+using System.Linq;
+
+namespace SunDrive;
+
+/// <summary>Plain assertion self-test for the pure logic. Runs anywhere.</summary>
+public static class SelfTest
+{
+    private static int _passed, _failed;
+
+    private static void Check(string name, bool condition, string detail = "")
+    {
+        if (condition) { _passed++; Console.WriteLine($"  PASS {name}"); }
+        else { _failed++; Console.WriteLine($"  FAIL {name} {detail}"); }
+    }
+
+    public static int Run()
+    {
+        Console.WriteLine("SunDrive self-test");
+
+        // --- obscure roundtrip ---
+        foreach (var pw in new[] { "hello", "p@ss w0rd!#$", "中文密码123", new string('x', 100) })
+            Check($"obscure roundtrip [{pw[..Math.Min(8, pw.Length)]}...]",
+                Core.Reveal(Core.Obscure(pw)) == pw);
+        Check("obscure empty", Core.Obscure("") == "" && Core.Reveal("") == "");
+        // print a sample so it can be cross-checked with `rclone reveal`
+        Console.WriteLine($"  sample obscured('sundrive-test') = {Core.Obscure("sundrive-test")}");
+
+        // --- R2 conf ---
+        var r2 = new DriveConfig
+        {
+            Name = "我的R2", Type = StorageType.CloudflareR2, DriveLetter = "R",
+            AccountId = "0123456789abcdef0123456789abcdef",
+            AccessKey = "AKIDEXAMPLE", SecretKey = "secret-example", Bucket = "my-bucket",
+            RemotePath = "videos/2026",
+        };
+        var conf = Core.BuildRcloneConf(new[] { r2 });
+        Check("r2 conf provider", conf.Contains("provider = Cloudflare"));
+        Check("r2 conf endpoint from account id",
+            conf.Contains("endpoint = https://0123456789abcdef0123456789abcdef.r2.cloudflarestorage.com"));
+        Check("r2 conf keys", conf.Contains("access_key_id = AKIDEXAMPLE") &&
+                               conf.Contains("secret_access_key = secret-example"));
+        Check("r2 remote target", Core.RemoteTarget(r2) == $"{r2.RemoteName}:my-bucket/videos/2026",
+            Core.RemoteTarget(r2));
+
+        var r2b = r2.Clone(); r2b.Endpoint = "https://custom.example.com"; r2b.RemotePath = "";
+        Check("r2 explicit endpoint wins", Core.R2Endpoint(r2b) == "https://custom.example.com");
+        Check("r2 target no subdir", Core.RemoteTarget(r2b) == $"{r2b.RemoteName}:my-bucket");
+
+        // --- other backends ---
+        var s3 = new DriveConfig
+        {
+            Name = "s3", Type = StorageType.S3Compatible, DriveLetter = "S",
+            Endpoint = "https://s3.example.com", Region = "us-east-1",
+            AccessKey = "ak", SecretKey = "sk", Bucket = "b",
+        };
+        var dav = new DriveConfig
+        {
+            Name = "dav", Type = StorageType.WebDav, DriveLetter = "W",
+            Url = "https://dav.example.com/remote.php/dav", Username = "alice", Password = "dav-pw",
+        };
+        var sftp = new DriveConfig
+        {
+            Name = "sftp", Type = StorageType.Sftp, DriveLetter = "T",
+            Host = "example.com", Port = 2222, Username = "bob", KeyFile = @"C:\Users\bob\.ssh\id_ed25519",
+        };
+        var ftp = new DriveConfig
+        {
+            Name = "ftp", Type = StorageType.Ftp, DriveLetter = "F",
+            Host = "ftp.example.com", Username = "carol", Password = "ftp-pw",
+        };
+        conf = Core.BuildRcloneConf(new[] { s3, dav, sftp, ftp });
+        Check("s3 conf", conf.Contains("provider = Other") && conf.Contains("region = us-east-1"));
+        Check("webdav conf", conf.Contains("type = webdav") && conf.Contains("user = alice"));
+        Check("webdav password obscured, not plaintext",
+            !conf.Contains("dav-pw") && conf.Contains("pass = "));
+        Check("sftp key file, no password", conf.Contains("key_file =") && conf.Contains("port = 2222"));
+        Check("ftp password obscured", !conf.Contains("ftp-pw"));
+        Check("dav target root", Core.RemoteTarget(dav) == $"{dav.RemoteName}:");
+
+        // --- mount args ---
+        var args = Core.BuildMountArgs(r2, @"C:\Users\x\AppData\Roaming\SunDrive\rclone.conf");
+        Check("mount args target+letter", args[0] == "mount" && args[2] == "R:");
+        Check("mount args cache full", args.Contains("--vfs-cache-mode") &&
+              args[args.IndexOf("--vfs-cache-mode") + 1] == "full");
+        Check("mount args cache size default", args[args.IndexOf("--vfs-cache-max-size") + 1] == "50G");
+        Check("mount args s3 chunk for R2", args.Contains("--s3-chunk-size"));
+        Check("mount args writable by default", !args.Contains("--read-only"));
+
+        var ro = dav.Clone(); ro.ReadOnly = true; ro.CacheMaxSize = "10G";
+        var roArgs = Core.BuildMountArgs(ro, "conf");
+        Check("mount args read-only flag", roArgs.Contains("--read-only"));
+        Check("mount args no s3 chunk for webdav", !roArgs.Contains("--s3-chunk-size"));
+        Check("mount args custom cache size", roArgs[roArgs.IndexOf("--vfs-cache-max-size") + 1] == "10G");
+
+        // --- config serialization with fake protector ---
+        var app = new AppConfig { StartWithWindows = true, Drives = new List<DriveConfig> { r2, dav } };
+        string Protect(string s) => Convert.ToBase64String(System.Text.Encoding.UTF8.GetBytes("X" + s));
+        string Unprotect(string s) => System.Text.Encoding.UTF8.GetString(Convert.FromBase64String(s))[1..];
+        var json = Core.SerializeConfig(app, Protect);
+        Check("json has no plaintext secret", !json.Contains("secret-example") && !json.Contains("dav-pw"));
+        Check("json marks encrypted", json.Contains("enc:"));
+        var back = Core.DeserializeConfig(json, Unprotect);
+        Check("json roundtrip drives", back.Drives.Count == 2 && back.StartWithWindows);
+        Check("json roundtrip secret", back.Drives[0].SecretKey == "secret-example");
+        Check("json roundtrip password", back.Drives[1].Password == "dav-pw");
+        Check("json roundtrip type", back.Drives[0].Type == StorageType.CloudflareR2 &&
+                                     back.Drives[1].Type == StorageType.WebDav);
+        Check("original config untouched by serialize", r2.SecretKey == "secret-example");
+
+        // --- validation ---
+        Check("validate ok drive", !r2.Validate().Any());
+        var bad = new DriveConfig { Name = "", Type = StorageType.CloudflareR2, DriveLetter = "1" };
+        Check("validate catches problems", bad.Validate().Count() >= 3,
+            string.Join(";", bad.Validate()));
+
+        Console.WriteLine($"SunDrive self-test: {_passed} passed, {_failed} failed");
+        return _failed == 0 ? 0 : 1;
+    }
+}
