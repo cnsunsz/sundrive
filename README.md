@@ -1,0 +1,74 @@
+# SunDrive
+
+把云存储挂载为 Windows 本地盘符的桌面软件，参考 RaiDrive 的使用方式，但：
+
+- **读写都可以**，包括 Cloudflare R2 / S3 这类对象存储（RaiDrive 免费版与学生版对对象存储只读）
+- **不限盘数**（RaiDrive 免费版/学生版限 8 个盘）
+- **没有广告**
+
+底层使用 [rclone](https://rclone.org/) 的 `mount` 命令 + [WinFsp](https://winfsp.dev/) 文件系统驱动，SunDrive 本身是图形界面与进程管理层，不自己写驱动。
+
+## 功能
+
+- 存储类型：Cloudflare R2、S3 兼容存储、WebDAV、SFTP、FTP，全部可读写
+- 每个存储独立选择盘符（C–Z，已占用会提示）、远程子目录、本地缓存上限、只读/可读写
+- 挂载 / 卸载 / 全部挂载 / 全部卸载，状态显示（已挂载 / 挂载中 / 未挂载 / 出错）
+- 开机自动挂载（单个存储）、开机自启 SunDrive
+- 系统托盘：关闭窗口最小化到托盘，托盘菜单可全部挂载/卸载/退出
+- 底部日志区显示 rclone 输出，方便排查
+- 密钥在配置中用 Windows DPAPI（当前用户）加密存储
+
+<!-- 截图占位：docs/screenshot.png -->
+
+## 安装使用
+
+1. 安装 [WinFsp](https://winfsp.dev/rel/)（一路下一步）。
+2. 下载 Release 里的 `SunDrive-win-x64.zip`，解压。包内已附带官方 rclone（Windows 版）；如果用源码构建的版本没有附带，请把 `rclone.exe` 放到 SunDrive.exe 同目录，或从 https://rclone.org/downloads/ 下载后加入 PATH。
+3. 运行 `SunDrive.exe`，点「添加存储」：
+   - **Cloudflare R2**：填账号 ID（或 endpoint）、Access Key ID、Secret Access Key、桶名。密钥在 Cloudflare 后台「R2 → 管理 R2 API 令牌」创建，权限选「对象读和写」。
+   - **S3 兼容**：填 endpoint、region（可空）、Access Key、Secret Key、桶名。
+   - **WebDAV**：填 URL、用户名、密码。
+   - **SFTP / FTP**：填主机、端口、用户名、密码（SFTP 也可填私钥路径）。
+4. 选盘符，点「挂载」，资源管理器里出现对应盘符即可读写。
+
+挂载参数：`--vfs-cache-mode full`（写入先落本地缓存再后台上传，拖大文件不卡资源管理器）、缓存上限默认 50G 可改、`--dir-cache-time 5m`、`--buffer-size 64M`、`--transfers 4`，R2/S3 另加 `--s3-chunk-size 64M`。
+
+注意：挂载盘里删除文件等于删除云端文件，没有回收站。
+
+## 配置与安全
+
+配置在 `%AppData%\SunDrive\`：
+
+- `drives.json`：存储列表，密钥字段经 DPAPI 加密，只有当前 Windows 账号能解密。
+- `rclone.conf`：SunDrive 生成给 rclone 用的配置，**里面含明文/可逆混淆的密钥**（rclone 的 obscure 只是防一眼看穿，不是加密）。不要把这个文件发给别人，也不要同步到公开位置。
+
+## 从源码构建
+
+需要 .NET 8 SDK（Windows 上构建，或任意平台交叉编译）：
+
+```powershell
+dotnet publish SunDrive.csproj -c Release -o publish
+```
+
+产出自包含单文件 `publish\SunDrive.exe`（win-x64，无需预装 .NET 运行时）。
+
+核心逻辑自测（任意平台可跑）：
+
+```powershell
+dotnet run --project tests/SelfTest
+```
+
+Windows 上也可以运行 `SunDrive.exe --selftest`。
+
+## 路线图
+
+- [ ] Google Drive / OneDrive / Dropbox（OAuth 授权流程）
+- [ ] 挂载失败自动重试与断线重连
+- [ ] 每盘流量/速度显示
+- [ ] 深色模式
+
+## 许可证
+
+- SunDrive 本项目：[MIT](LICENSE)
+- [rclone](https://github.com/rclone/rclone)：MIT。Release 包内附带的 rclone.exe 为官方构建，版权归 rclone 作者所有。
+- [WinFsp](https://github.com/winfsp/winfsp)：GPLv3，是独立安装的依赖，**不随本项目分发**，请从官网下载安装。
