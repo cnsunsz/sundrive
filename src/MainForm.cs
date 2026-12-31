@@ -13,7 +13,7 @@ namespace SunDrive;
 
 public sealed class MainForm : Form
 {
-    public const string AppVersion = "v0.4.2";
+    public const string AppVersion = "v0.4.3";
     private const int MaxLogLines = 800;
 
     private readonly RcloneManager _manager = new();
@@ -79,6 +79,8 @@ public sealed class MainForm : Form
     private float _pulsePhase;
     private bool _testingSelected;
     private bool _syncingToggle;
+    private bool _exiting;
+    private readonly HashSet<string> _deletingIds = new();
 
     private DriveConfig Selected => _config.Drives.FirstOrDefault(d => d.Id == _selectedId);
     private int U(double v) => Theme.Scale(this, v);
@@ -698,15 +700,23 @@ public sealed class MainForm : Form
     private async void DeleteDrive(DriveConfig target = null)
     {
         var drive = target ?? Selected;
-        if (drive == null) return;
+        if (drive == null || _deletingIds.Contains(drive.Id)) return;
         if (MessageBox.Show(this, $"确定要删除存储「{drive.Name}」吗？\n云端文件不会被删除。", "删除存储",
                 MessageBoxButtons.YesNo, MessageBoxIcon.Question) != DialogResult.Yes) return;
-        await _manager.UnmountAsync(drive);
-        _config.Drives.Remove(drive);
-        if (_selectedId == drive.Id) _selectedId = null;
-        SaveConfig();
-        RefreshAll();
-        _toast.ShowToast($"已删除存储「{drive.Name}」");
+        _deletingIds.Add(drive.Id);
+        try
+        {
+            await _manager.UnmountAsync(drive);
+            _config.Drives.Remove(drive);
+            if (_selectedId == drive.Id) _selectedId = null;
+            SaveConfig();
+            RefreshAll();
+            _toast.ShowToast($"已删除存储「{drive.Name}」");
+        }
+        finally
+        {
+            _deletingIds.Remove(drive.Id);
+        }
     }
 
     private async System.Threading.Tasks.Task TestSelectedDriveAsync()
@@ -1003,19 +1013,28 @@ public sealed class MainForm : Form
 
     private async void ExitApp()
     {
-        if (_manager.AnyMounted)
+        if (_exiting) return;
+        _exiting = true;
+        try
         {
-            ShowWindow();
-            var result = MessageBox.Show(this,
-                "还有云存储正在挂载。\n退出 SunDrive 将优雅卸载所有云盘并自动清理临时运行文件与缓存，确定退出吗？",
-                "退出 SunDrive", MessageBoxButtons.YesNo, MessageBoxIcon.Question);
-            if (result != DialogResult.Yes) return;
-            await _manager.UnmountAllAsync(_config.Drives);
+            if (_manager.AnyMounted)
+            {
+                ShowWindow();
+                var result = MessageBox.Show(this,
+                    "还有云存储正在挂载。\n退出 SunDrive 将优雅卸载所有云盘并自动清理临时运行文件与缓存，确定退出吗？",
+                    "退出 SunDrive", MessageBoxButtons.YesNo, MessageBoxIcon.Question);
+                if (result != DialogResult.Yes) return;
+                await _manager.UnmountAllAsync(_config.Drives);
+            }
+            _manager.CleanupRuntime(cleanCache: true);
+            _reallyExit = true;
+            _tray.Visible = false;
+            Close();
         }
-        _manager.CleanupRuntime(cleanCache: true);
-        _reallyExit = true;
-        _tray.Visible = false;
-        Close();
+        finally
+        {
+            _exiting = false;
+        }
     }
 
     // =========================================================================

@@ -253,6 +253,7 @@ public sealed class EditDriveForm : Form
         };
 
         Opacity = 0;
+        DpiChanged += (_, _) => { LayoutHeader(); LayoutFooter(); LayoutContent(); Invalidate(true); };
         Shown += (_, _) =>
         {
             LayoutHeader();

@@ -262,32 +262,43 @@ public sealed class RcloneManager : IDisposable
         try { if (File.Exists(RcloneConfPath)) File.Delete(RcloneConfPath); } catch { allClean = false; }
         try { if (File.Exists(RcloneConfPath + ".tmp")) File.Delete(RcloneConfPath + ".tmp"); } catch { /* ignore */ }
 
-        // 2. Delete extracted embedded rclone.exe for this session
+        // 2. Delete extracted embedded rclone.exe for this session (retry briefly in case
+        // Windows Defender or OS kernel still holds the file handle for ~100ms after exit)
         lock (ExtractGate)
         {
             _extractedRclonePath = null;
-            try
-            {
-                if (Directory.Exists(SessionRuntimeDir))
-                    Directory.Delete(SessionRuntimeDir, recursive: true);
-            }
-            catch { allClean = false; }
+            if (!TryDeleteDirWithRetry(SessionRuntimeDir)) allClean = false;
             TryDeleteEmptyDir(RuntimeRootDir);
         }
 
         // 3. Clean managed VFS cache if requested
         if (cleanCache)
         {
-            try
-            {
-                if (Directory.Exists(CacheDir))
-                    Directory.Delete(CacheDir, recursive: true);
-            }
-            catch { allClean = false; }
+            if (!TryDeleteDirWithRetry(CacheDir)) allClean = false;
         }
 
         TryDeleteEmptyDir(LocalDataDir);
         return allClean;
+    }
+
+    private static bool TryDeleteDirWithRetry(string dir, int attempts = 5)
+    {
+        if (!Directory.Exists(dir)) return true;
+        for (int i = 0; i < attempts; i++)
+        {
+            try
+            {
+                Directory.Delete(dir, recursive: true);
+                return true;
+            }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+            {
+                if (i == attempts - 1) return false;
+                Thread.Sleep(100);
+            }
+            catch { return false; }
+        }
+        return !Directory.Exists(dir);
     }
 
     public bool ClearCacheOnly()
@@ -315,10 +326,37 @@ public sealed class RcloneManager : IDisposable
 
     public void Dispose()
     {
-        bool hadProcs;
-        lock (_gate) hadProcs = _processes.Count > 0;
+        // Fast graceful /core/quit attempt for any still-mounted drives (e.g. Windows shutdown)
+        List<(Process Proc, int Port, string Pass, string Letter)> running;
+        lock (_gate)
+        {
+            running = _processes.Select(kv =>
+            {
+                _rc.TryGetValue(kv.Key, out var rc);
+                return (kv.Value, rc.Port, rc.Pass, kv.Key);
+            }).ToList();
+        }
+
+        if (running.Count > 0)
+        {
+            try
+            {
+                var quitTasks = running
+                    .Where(r => r.Port > 0 && !r.Proc.HasExited)
+                    .Select(r => TryRcPostAsync(null, r.Port, r.Pass, "/core/quit", "{}"))
+                    .ToArray();
+                if (quitTasks.Length > 0)
+                    Task.WhenAll(quitTasks).Wait(1500);
+                foreach (var r in running)
+                {
+                    try { if (!r.Proc.HasExited) r.Proc.WaitForExit(500); } catch { /* ignore */ }
+                }
+            }
+            catch { /* best effort on shutdown */ }
+        }
+
         _job.Dispose();
-        if (hadProcs) Thread.Sleep(150);
+        if (running.Count > 0) Thread.Sleep(150);
         CleanAllStaleSunDriveMappings();
         CleanupRuntime(cleanCache: true);
     }
@@ -1138,12 +1176,13 @@ public sealed class RcloneManager : IDisposable
             var sb = new StringBuilder(512);
             int len = sb.Capacity;
             int rc = WNetGetConnectionW(letter.ToUpperInvariant() + ":", sb, ref len);
-            // 0 = connected, 1201 = ERROR_CONNECTION_UNAVAIL (disconnected red-X)
             if (rc is 0 or 1201)
             {
                 var remote = sb.ToString();
-                if (remote.Contains("SunDrive-", StringComparison.OrdinalIgnoreCase))
+                if (remote.Contains("SunDrive", StringComparison.OrdinalIgnoreCase))
                 {
+                    // 1201 = ERROR_CONNECTION_UNAVAIL (red-X disconnected): no need to touch Directory.Exists
+                    if (rc == 1201) return true;
                     return !Directory.Exists(letter + ":\\");
                 }
             }

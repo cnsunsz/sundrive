@@ -32,7 +32,7 @@ public sealed class CloudOrganizerForm : Form
     private readonly PillButton _mkdirBtn = new() { Text = "新建文件夹", Variant = ButtonVariant.Secondary, Glyph = GlyphKind.Plus };
 
     private readonly CardPanel _listCard = new();
-    private readonly ListView _list = new()
+    private readonly DoubleBufferedListView _list = new()
     {
         View = View.Details,
         FullRowSelect = true,
@@ -416,7 +416,7 @@ public sealed class CloudOrganizerForm : Form
                 int step = i + 1;
                 _statusLbl.Text = $"正在{actionName} ({step}/{items.Count})：{item.Name} …";
                 var (ok, msg) = await _manager.ServerSideTransferAsync(_drive, isMove, src, dst,
-                    line => { if (!IsDisposed) BeginInvoke(() => _statusLbl.Text = $"[{step}/{items.Count}] {item.Name} · {line}"); },
+                    line => SafeStatus($"[{step}/{items.Count}] {item.Name} · {line}"),
                     _opCts.Token);
 
                 if (ok) okCount++;
@@ -463,7 +463,7 @@ public sealed class CloudOrganizerForm : Form
         _opCts = new CancellationTokenSource();
 
         var (ok, msg) = await _manager.ServerSideTransferAsync(_drive, isMove: true, src, dst,
-            line => { if (!IsDisposed) BeginInvoke(() => _statusLbl.Text = line); }, _opCts.Token);
+            SafeStatus, _opCts.Token);
         if (IsDisposed) return;
         SetBusy(false);
         await LoadDirAsync(_currentDir);
@@ -509,6 +509,17 @@ public sealed class CloudOrganizerForm : Form
         _toast.ShowToast(okCount == items.Count ? $"已删除 {okCount} 项" : $"删除失败：{lastErr}", isError: okCount != items.Count);
     }
 
+    private void SafeStatus(string text)
+    {
+        if (IsDisposed || !IsHandleCreated) return;
+        try
+        {
+            if (InvokeRequired) BeginInvoke(() => { if (!IsDisposed) _statusLbl.Text = text; });
+            else _statusLbl.Text = text;
+        }
+        catch { /* form closing */ }
+    }
+
     private string PromptPathDialog(string title, string caption, string initialValue, List<string> suggestions)
     {
         using var dlg = new Form
@@ -521,7 +532,8 @@ public sealed class CloudOrganizerForm : Form
             Icon = Icon,
         };
         Theme.ApplyForm(dlg);
-        int S(double v) => Theme.Scale(dlg, v);
+        // Scale using the active parent window's actual DPI (dlg handle is not created yet)
+        int S(double v) => Theme.Scale(this, v);
         dlg.ClientSize = new Size(S(500), S(suggestions != null ? 190 : 170));
 
         var lbl = new Label
@@ -568,5 +580,14 @@ public sealed class CloudOrganizerForm : Form
         };
 
         return dlg.ShowDialog(this) == DialogResult.OK ? getVal() : null;
+    }
+
+    private sealed class DoubleBufferedListView : ListView
+    {
+        public DoubleBufferedListView()
+        {
+            DoubleBuffered = true;
+            SetStyle(ControlStyles.OptimizedDoubleBuffer | ControlStyles.AllPaintingInWmPaint, true);
+        }
     }
 }
