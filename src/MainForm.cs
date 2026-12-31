@@ -13,33 +13,45 @@ public sealed class MainForm : Form
 {
     private readonly RcloneManager _manager = new();
     private AppConfig _config = new();
-    private readonly ListView _list = new() { View = View.Details, FullRowSelect = true, MultiSelect = false };
-    private readonly Label _detail = new() { AutoSize = false, Dock = DockStyle.Top, Height = 130, Padding = new Padding(10) };
+    private readonly FlowLayoutPanel _cards = new()
+    {
+        Dock = DockStyle.Fill, FlowDirection = FlowDirection.TopDown,
+        WrapContents = false, AutoScroll = true, BackColor = Theme.Background,
+        Padding = new Padding(0, 0, 6, 0),
+    };
+    private readonly Label _detailTitle = new() { Font = Theme.Title, ForeColor = Theme.TextPrimary, AutoSize = true };
+    private readonly Label _detailBody = new()
+    {
+        Font = Theme.Body, ForeColor = Theme.TextSecondary, AutoSize = false,
+        Dock = DockStyle.Fill, Padding = new Padding(0, 6, 0, 0),
+    };
     private readonly TextBox _log = new()
     {
         Multiline = true, ReadOnly = true, ScrollBars = ScrollBars.Vertical,
-        Dock = DockStyle.Bottom, Height = 150, Font = new Font("Consolas", 8.5f),
+        Dock = DockStyle.Fill, Font = Theme.Mono, BorderStyle = BorderStyle.None,
+        BackColor = Theme.Card, ForeColor = Theme.TextPrimary,
     };
-    private readonly Button _mountBtn = new() { Text = "挂载", Width = 110, Height = 36 };
-    private readonly Button _unmountBtn = new() { Text = "卸载", Width = 110, Height = 36 };
-    private readonly Button _openBtn = new() { Text = "打开资源管理器", Width = 150, Height = 36 };
-    private readonly CheckBox _autostartBox = new() { Text = "开机自启 SunDrive", AutoSize = true };
+    private readonly PillButton _mountBtn = new() { Text = "挂载", Width = 120, Primary = true };
+    private readonly PillButton _unmountBtn = new() { Text = "卸载", Width = 120 };
+    private readonly PillButton _openBtn = new() { Text = "打开资源管理器", Width = 170 };
+    private readonly IosToggle _autostartToggle = new() { Text = "开机自启", Width = 150 };
     private readonly NotifyIcon _tray = new();
     private readonly Timer _timer = new() { Interval = 1500 };
+    private string _selectedId;
     private bool _reallyExit;
 
     private DriveConfig Selected =>
-        _list.SelectedItems.Count > 0 ? (DriveConfig)_list.SelectedItems[0].Tag : null;
+        _config.Drives.FirstOrDefault(d => d.Id == _selectedId);
 
     public MainForm()
     {
         Text = "SunDrive - 云存储挂载";
-        Width = 920;
-        Height = 640;
-        MinimumSize = new Size(760, 500);
+        Width = 980;
+        Height = 720;
+        MinimumSize = new Size(820, 560);
         StartPosition = FormStartPosition.CenterScreen;
-        Font = new Font("Microsoft YaHei UI", 9.5f);
-        try { Icon = SystemIcons.Application; } catch { /* default icon */ }
+        Theme.ApplyForm(this);
+        Icon = Theme.LoadAppIcon();
 
         LoadConfig();
         BuildLayout();
@@ -62,39 +74,73 @@ public sealed class MainForm : Form
     // ---------- layout ----------
     private void BuildLayout()
     {
-        var toolbar = new FlowLayoutPanel { Dock = DockStyle.Top, Height = 48, Padding = new Padding(8) };
-        var add = new Button { Text = "＋ 添加存储", Width = 120, Height = 34 };
-        var edit = new Button { Text = "编辑", Width = 80, Height = 34 };
-        var delete = new Button { Text = "删除", Width = 80, Height = 34 };
-        var mountAll = new Button { Text = "全部挂载", Width = 100, Height = 34 };
-        var unmountAll = new Button { Text = "全部卸载", Width = 100, Height = 34 };
+        // Header: large title + subtitle + version
+        var header = new Panel { Dock = DockStyle.Top, Height = 96, BackColor = Theme.Background };
+        var title = new Label
+        {
+            Text = "SunDrive", Font = Theme.LargeTitle, ForeColor = Theme.TextPrimary,
+            AutoSize = true, Location = new Point(20, 14),
+        };
+        var subtitle = new Label
+        {
+            Text = "云存储挂载 · 读写不限盘数 · 无广告", Font = Theme.Body,
+            ForeColor = Theme.TextSecondary, AutoSize = true, Location = new Point(22, 62),
+        };
+        var version = new Label
+        {
+            Text = "v0.2.0", Font = Theme.Caption, ForeColor = Theme.TextSecondary,
+            AutoSize = true, Anchor = AnchorStyles.Top | AnchorStyles.Right,
+        };
+        version.Location = new Point(Width - version.PreferredWidth - 24, 24);
+        header.Controls.AddRange(new Control[] { title, subtitle, version });
+
+        // Toolbar
+        var toolbar = new Panel { Dock = DockStyle.Top, Height = 56, BackColor = Theme.Background };
+        var add = new PillButton { Text = "＋ 添加存储", Width = 140, Primary = true, Location = new Point(20, 8) };
+        var edit = new PillButton { Text = "编辑", Width = 90, Location = new Point(172, 8) };
+        var delete = new PillButton { Text = "删除", Width = 90, Danger = true, Location = new Point(274, 8) };
+        var mountAll = new PillButton { Text = "全部挂载", Width = 120, Location = new Point(376, 8) };
+        var unmountAll = new PillButton { Text = "全部卸载", Width = 120, Location = new Point(508, 8) };
         add.Click += (_, _) => AddDrive();
         edit.Click += (_, _) => EditDrive();
         delete.Click += (_, _) => DeleteDrive();
         mountAll.Click += (_, _) => { foreach (var d in _config.Drives) MountDrive(d); };
         unmountAll.Click += (_, _) => _manager.UnmountAll(_config.Drives);
-        _autostartBox.Checked = _config.StartWithWindows;
-        _autostartBox.Padding = new Padding(16, 8, 0, 0);
-        _autostartBox.CheckedChanged += (_, _) =>
+        _autostartToggle.Checked = _config.StartWithWindows;
+        _autostartToggle.Anchor = AnchorStyles.Top | AnchorStyles.Right;
+        _autostartToggle.Location = new Point(Width - _autostartToggle.Width - 20, 12);
+        _autostartToggle.CheckedChanged += (_, _) =>
         {
-            _config.StartWithWindows = _autostartBox.Checked;
-            SetAutostart(_autostartBox.Checked);
+            _config.StartWithWindows = _autostartToggle.Checked;
+            SetAutostart(_autostartToggle.Checked);
             SaveConfig();
         };
-        toolbar.Controls.AddRange(new Control[] { add, edit, delete, mountAll, unmountAll, _autostartBox });
+        toolbar.Controls.AddRange(new Control[] { add, edit, delete, mountAll, unmountAll, _autostartToggle });
 
-        _list.Columns.Add("名称", 180);
-        _list.Columns.Add("类型", 140);
-        _list.Columns.Add("盘符", 60);
-        _list.Columns.Add("状态", 110);
-        _list.Dock = DockStyle.Fill;
-        _list.SelectedIndexChanged += (_, _) => RefreshDetail();
-        _list.DoubleClick += (_, _) => EditDrive();
+        // Left: drive cards
+        var left = new Panel
+        {
+            Dock = DockStyle.Left, Width = 440, BackColor = Theme.Background,
+            Padding = new Padding(20, 0, 10, 0),
+        };
+        var listLabel = new SectionLabel("我的存储") { Dock = DockStyle.Top };
+        left.Controls.Add(_cards);
+        left.Controls.Add(listLabel);
+        _cards.Resize += (_, _) => LayoutCards();
 
-        var left = new Panel { Dock = DockStyle.Left, Width = 500, Padding = new Padding(8, 0, 4, 8) };
-        left.Controls.Add(_list);
+        // Right: detail card + actions + hint
+        var detailCard = new CardPanel { Dock = DockStyle.Top, Height = 210, Padding = new Padding(18) };
+        detailCard.Controls.Add(_detailBody);
+        detailCard.Controls.Add(_detailTitle);
+        _detailTitle.Dock = DockStyle.Top;
 
-        var actions = new FlowLayoutPanel { Dock = DockStyle.Top, Height = 52, Padding = new Padding(10, 6, 0, 0) };
+        var actions = new FlowLayoutPanel
+        {
+            Dock = DockStyle.Top, Height = 58, BackColor = Theme.Background,
+            Padding = new Padding(0, 14, 0, 0),
+        };
+        _mountBtn.Margin = new Padding(0, 0, 12, 0);
+        _unmountBtn.Margin = new Padding(0, 0, 12, 0);
         _mountBtn.Click += (_, _) => { if (Selected != null) MountDrive(Selected); };
         _unmountBtn.Click += (_, _) => { if (Selected != null) _manager.Unmount(Selected); };
         _openBtn.Click += (_, _) => OpenExplorer();
@@ -102,21 +148,47 @@ public sealed class MainForm : Form
 
         var hint = new Label
         {
-            Dock = DockStyle.Top, Height = 70, Padding = new Padding(10),
-            ForeColor = Color.Gray,
-            Text = "读写不限盘数、无广告。挂载盘里删除文件等于删除云端文件，没有回收站，请谨慎。\n" +
+            Dock = DockStyle.Top, Height = 64, Font = Theme.Caption,
+            ForeColor = Theme.TextSecondary, Padding = new Padding(2, 10, 0, 0),
+            Text = "挂载盘里删除文件等于删除云端文件，没有回收站，请谨慎。\n" +
                    "关闭窗口会最小化到系统托盘；右键托盘图标可退出。",
         };
 
-        var right = new Panel { Dock = DockStyle.Fill };
+        var right = new Panel
+        {
+            Dock = DockStyle.Fill, BackColor = Theme.Background,
+            Padding = new Padding(10, 26, 20, 0),
+        };
         right.Controls.Add(hint);
         right.Controls.Add(actions);
-        right.Controls.Add(_detail);
+        right.Controls.Add(detailCard);
+
+        // Bottom: log card
+        var logCard = new CardPanel
+        {
+            Dock = DockStyle.Bottom, Height = 168, Padding = new Padding(16, 10, 16, 12),
+        };
+        var logOuter = new Panel
+        {
+            Dock = DockStyle.Bottom, Height = 188, BackColor = Theme.Background,
+            Padding = new Padding(20, 8, 20, 16),
+        };
+        var logLabel = new SectionLabel("日志") { Dock = DockStyle.Top, Margin = new Padding(0) };
+        logCard.Controls.Add(_log);
+        logCard.Controls.Add(logLabel);
+        logOuter.Controls.Add(logCard);
 
         Controls.Add(right);
         Controls.Add(left);
-        Controls.Add(_log);
+        Controls.Add(logOuter);
         Controls.Add(toolbar);
+        Controls.Add(header);
+    }
+
+    private void LayoutCards()
+    {
+        int width = Math.Max(280, _cards.ClientSize.Width - 8);
+        foreach (Control c in _cards.Controls) c.Width = width;
     }
 
     private void BuildTray()
@@ -127,7 +199,7 @@ public sealed class MainForm : Form
         menu.Items.Add("全部卸载", null, (_, _) => _manager.UnmountAll(_config.Drives));
         menu.Items.Add(new ToolStripSeparator());
         menu.Items.Add("退出", null, (_, _) => ExitApp());
-        _tray.Icon = SystemIcons.Application;
+        _tray.Icon = Icon;
         _tray.Text = "SunDrive";
         _tray.ContextMenuStrip = menu;
         _tray.Visible = true;
@@ -181,8 +253,8 @@ public sealed class MainForm : Form
         if (form.ShowDialog(this) != DialogResult.OK) return;
         _config.Drives.Add(drive);
         SaveConfig();
+        _selectedId = drive.Id;
         RefreshList();
-        SelectDrive(drive);
     }
 
     private void EditDrive()
@@ -201,8 +273,8 @@ public sealed class MainForm : Form
         var index = _config.Drives.IndexOf(drive);
         _config.Drives[index] = copy;
         SaveConfig();
+        _selectedId = copy.Id;
         RefreshList();
-        SelectDrive(copy);
     }
 
     private void DeleteDrive()
@@ -213,6 +285,7 @@ public sealed class MainForm : Form
                 MessageBoxButtons.YesNo, MessageBoxIcon.Question) != DialogResult.Yes) return;
         _manager.Unmount(drive);
         _config.Drives.Remove(drive);
+        if (_selectedId == drive.Id) _selectedId = null;
         SaveConfig();
         RefreshList();
     }
@@ -273,31 +346,33 @@ public sealed class MainForm : Form
     // ---------- refresh ----------
     private void RefreshList()
     {
-        var selectedId = Selected?.Id;
-        _list.BeginUpdate();
-        _list.Items.Clear();
+        if (Selected == null && _config.Drives.Count > 0)
+            _selectedId = _config.Drives[0].Id;
+        _cards.SuspendLayout();
+        _cards.Controls.Clear();
+        if (_config.Drives.Count == 0)
+        {
+            var empty = new CardPanel { Height = 110, Margin = new Padding(0, 0, 0, 12) };
+            empty.Controls.Add(new Label
+            {
+                Text = "还没有存储\n点上方「添加存储」，填好 R2 / S3 / WebDAV / SFTP / FTP 信息即可挂载为本地盘符，读写都可以。",
+                Font = Theme.Body, ForeColor = Theme.TextSecondary, Dock = DockStyle.Fill,
+            });
+            _cards.Controls.Add(empty);
+        }
         foreach (var d in _config.Drives)
         {
-            var item = new ListViewItem(new[]
+            var row = new DriveCardRow(d, _manager.StateOf(d), d.Id == _selectedId)
             {
-                d.Name,
-                StorageTypeNames.Display(d.Type),
-                d.DriveLetter + ":",
-                StateText(_manager.StateOf(d)),
-            }) { Tag = d };
-            if (_manager.StateOf(d) == MountState.Mounted) item.ForeColor = Color.DarkGreen;
-            if (_manager.StateOf(d) == MountState.Error) item.ForeColor = Color.DarkRed;
-            _list.Items.Add(item);
-            if (d.Id == selectedId) item.Selected = true;
+                Margin = new Padding(0, 0, 0, 12),
+            };
+            row.Click += (_, _) => { _selectedId = d.Id; RefreshList(); };
+            row.DoubleClick += (_, _) => { _selectedId = d.Id; EditDrive(); };
+            _cards.Controls.Add(row);
         }
-        _list.EndUpdate();
+        _cards.ResumeLayout();
+        LayoutCards();
         RefreshDetail();
-    }
-
-    private void SelectDrive(DriveConfig drive)
-    {
-        foreach (ListViewItem item in _list.Items)
-            item.Selected = ((DriveConfig)item.Tag).Id == drive.Id;
     }
 
     private void RefreshDetail()
@@ -305,16 +380,17 @@ public sealed class MainForm : Form
         var d = Selected;
         if (d == null)
         {
-            _detail.Text = _config.Drives.Count == 0
-                ? "还没有存储。点左上角「添加存储」，填好 R2 / S3 / WebDAV / SFTP / FTP 信息即可挂载为本地盘符，读写都可以。"
+            _detailTitle.Text = "未选择存储";
+            _detailBody.Text = _config.Drives.Count == 0
+                ? "添加第一个存储后，这里会显示它的类型、盘符和挂载状态。"
                 : "在左侧选择一个存储。";
             _mountBtn.Enabled = _unmountBtn.Enabled = _openBtn.Enabled = false;
             return;
         }
         var state = _manager.StateOf(d);
-        _detail.Text =
-            $"{d.Name}\n" +
-            $"类型：{StorageTypeNames.Display(d.Type)}    盘符：{d.DriveLetter}:    状态：{StateText(state)}\n" +
+        _detailTitle.Text = d.Name;
+        _detailBody.Text =
+            $"类型：{StorageTypeNames.Display(d.Type)}    盘符：{d.DriveLetter}:    状态：{StateText(state)}\n\n" +
             $"远程路径：{Core.RemoteTarget(d)}\n" +
             $"模式：{(d.ReadOnly ? "只读" : "可读写")}    缓存上限：{d.CacheMaxSize}    " +
             $"开机自动挂载：{(d.AutoMount ? "是" : "否")}";
@@ -323,12 +399,12 @@ public sealed class MainForm : Form
         _openBtn.Enabled = state == MountState.Mounted;
     }
 
-    private static string StateText(MountState s) => s switch
+    internal static string StateText(MountState s) => s switch
     {
-        MountState.Mounted => "● 已挂载",
-        MountState.Mounting => "◐ 挂载中",
-        MountState.Error => "✕ 出错",
-        _ => "○ 未挂载",
+        MountState.Mounted => "已挂载",
+        MountState.Mounting => "挂载中",
+        MountState.Error => "出错",
+        _ => "未挂载",
     };
 
     private void AppendLog(string msg)
@@ -362,5 +438,69 @@ public sealed class MainForm : Form
         _reallyExit = true;
         _tray.Visible = false;
         Close();
+    }
+
+    /// <summary>One storage as an iOS-style white card row with status dot.</summary>
+    private sealed class DriveCardRow : Panel
+    {
+        private readonly DriveConfig _drive;
+        private readonly MountState _state;
+        private readonly bool _selected;
+
+        public DriveCardRow(DriveConfig drive, MountState state, bool selected)
+        {
+            _drive = drive;
+            _state = state;
+            _selected = selected;
+            Height = 78;
+            BackColor = Theme.Background;
+            Cursor = Cursors.Hand;
+            DoubleBuffered = true;
+        }
+
+        protected override void OnPaint(PaintEventArgs e)
+        {
+            base.OnPaint(e);
+            var g = e.Graphics;
+            Theme.FillRounded(g, ClientRectangle, 14,
+                _selected ? Theme.SelectedFill : Theme.Card,
+                _selected ? Theme.Primary : Theme.Separator);
+
+            // drive letter badge
+            var badge = new Rectangle(14, 17, 44, 44);
+            Theme.FillRounded(g, badge, 12, Theme.Primary);
+            TextRenderer.DrawText(g, _drive.DriveLetter + ":", Theme.Font(13f, FontStyle.Bold),
+                badge, Color.White,
+                TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter);
+
+            int textX = 72;
+            var nameRect = new Rectangle(textX, 13, Math.Max(40, Width - textX - 118), 26);
+            TextRenderer.DrawText(g, _drive.Name, Theme.BodyBold, nameRect, Theme.TextPrimary,
+                TextFormatFlags.Left | TextFormatFlags.VerticalCenter | TextFormatFlags.EndEllipsis);
+            var subRect = new Rectangle(textX, 41, Math.Max(40, Width - textX - 118), 22);
+            TextRenderer.DrawText(g,
+                $"{StorageTypeNames.Display(_drive.Type)} · {(_drive.ReadOnly ? "只读" : "可读写")}",
+                Theme.Caption, subRect, Theme.TextSecondary,
+                TextFormatFlags.Left | TextFormatFlags.VerticalCenter | TextFormatFlags.EndEllipsis);
+
+            // status dot + text, right aligned
+            var dotColor = _state switch
+            {
+                MountState.Mounted => Theme.Green,
+                MountState.Mounting => Theme.Orange,
+                MountState.Error => Theme.Red,
+                _ => ColorTranslator.FromHtml("#C7C7CC"),
+            };
+            var status = StateText(_state);
+            var statusSize = TextRenderer.MeasureText(status, Theme.Caption);
+            int statusX = Width - statusSize.Width - 16;
+            g.SmoothingMode = System.Drawing.Drawing2D.SmoothingMode.AntiAlias;
+            using (var brush = new SolidBrush(dotColor))
+                g.FillEllipse(brush, statusX - 16, Height / 2 - 5, 10, 10);
+            TextRenderer.DrawText(g, status, Theme.Caption,
+                new Rectangle(statusX, 0, statusSize.Width + 4, Height),
+                _state == MountState.Error ? Theme.Red : Theme.TextSecondary,
+                TextFormatFlags.Left | TextFormatFlags.VerticalCenter);
+        }
     }
 }
