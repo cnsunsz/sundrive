@@ -158,7 +158,7 @@ public static class Core
     /// <summary>rclone remote path, e.g. sundrive_ab12:bucket/sub/dir</summary>
     public static string RemoteTarget(DriveConfig d)
     {
-        var path = (d.RemotePath ?? "").Trim().Trim('/');
+        var path = (d.RemotePath ?? "").Trim().Replace('\\', '/').Trim('/');
         if (StorageTypeNames.IsObjectStorage(d.Type))
         {
             var target = $"{d.RemoteName}:{d.Bucket.Trim()}";
@@ -168,7 +168,11 @@ public static class Core
     }
 
     // ---------- mount arguments ----------
-    public static List<string> BuildMountArgs(DriveConfig d, string rcloneConfPath)
+    /// <summary>Mount arguments. When rcPort &gt; 0, rclone's local RC API is
+    /// enabled on 127.0.0.1 so SunDrive can ask it to unmount gracefully
+    /// (flushing the VFS write cache) instead of killing the process.</summary>
+    public static List<string> BuildMountArgs(DriveConfig d, string rcloneConfPath,
+        int rcPort = 0, string rcPass = null)
     {
         var args = new List<string>
         {
@@ -183,7 +187,18 @@ public static class Core
             "--buffer-size", "64M",
             "--transfers", "4",
             "--volname", "SunDrive-" + d.Name,
+            "--vfs-write-back", "5s",
         };
+        if (rcPort > 0)
+        {
+            args.Add("--rc");
+            args.Add("--rc-addr");
+            args.Add($"127.0.0.1:{rcPort}");
+            args.Add("--rc-user");
+            args.Add("sundrive");
+            args.Add("--rc-pass");
+            args.Add(rcPass ?? "");
+        }
         if (StorageTypeNames.IsObjectStorage(d.Type))
         {
             args.Add("--s3-chunk-size");
@@ -217,16 +232,42 @@ public static class Core
         return JsonSerializer.Serialize(copy, JsonOptions);
     }
 
-    public static AppConfig DeserializeConfig(string json, Func<string, string> unprotect)
+    public static AppConfig DeserializeConfig(string json, Func<string, string> unprotect,
+        Action<string> onSecretError = null)
     {
         var config = JsonSerializer.Deserialize<AppConfig>(json, JsonOptions) ?? new AppConfig();
+        config.Drives ??= new List<DriveConfig>();
+        var seenIds = new HashSet<string>();
         foreach (var d in config.Drives)
         {
-            if (d.SecretKey.StartsWith(SecretPrefix, StringComparison.Ordinal))
-                d.SecretKey = unprotect(d.SecretKey[SecretPrefix.Length..]);
-            if (d.Password.StartsWith(SecretPrefix, StringComparison.Ordinal))
-                d.Password = unprotect(d.Password[SecretPrefix.Length..]);
+            // Tolerate hand-edited / older config files: never crash on nulls.
+            d.Id = string.IsNullOrWhiteSpace(d.Id) || !seenIds.Add(d.Id)
+                ? Guid.NewGuid().ToString("N") : d.Id;
+            seenIds.Add(d.Id);
+            d.Name ??= ""; d.Endpoint ??= ""; d.Region ??= ""; d.Bucket ??= "";
+            d.AccountId ??= ""; d.AccessKey ??= ""; d.Url ??= ""; d.Host ??= "";
+            d.Username ??= ""; d.KeyFile ??= ""; d.RemotePath ??= "";
+            d.CacheMaxSize = string.IsNullOrWhiteSpace(d.CacheMaxSize) ? "50G" : d.CacheMaxSize;
+            d.DriveLetter = (d.DriveLetter ?? "R").Trim().ToUpperInvariant();
+            if (d.DriveLetter.Length != 1) d.DriveLetter = "R";
+            d.SecretKey = UnprotectField(d.SecretKey, unprotect, onSecretError);
+            d.Password = UnprotectField(d.Password, unprotect, onSecretError);
         }
         return config;
+    }
+
+    private static string UnprotectField(string value, Func<string, string> unprotect,
+        Action<string> onError)
+    {
+        if (string.IsNullOrEmpty(value)) return "";
+        if (!value.StartsWith(SecretPrefix, StringComparison.Ordinal)) return value;
+        try { return unprotect(value[SecretPrefix.Length..]) ?? ""; }
+        catch (Exception ex)
+        {
+            // e.g. config copied from another Windows user: DPAPI cannot
+            // decrypt. Blank the secret instead of losing the whole config.
+            onError?.Invoke(ex.Message);
+            return "";
+        }
     }
 }
